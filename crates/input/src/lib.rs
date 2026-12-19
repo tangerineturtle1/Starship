@@ -412,9 +412,38 @@ const BUTTONS: [(Action, u32); 12] = [
 
 /// Buttons, stick and shake from the keyboard, mouse and gamepad through the bindings: an
 /// action counts by whichever of its bindings is pushed furthest.
+#[cfg(test)]
 fn map(settings: &InputSettings, desk: &Desk, pad: Option<&Pad>) -> Remote {
+    map_picking(settings, desk, pad, false)
+}
+
+/// The mouse's left and right buttons.
+const LEFT_CLICK: Option<InputBind> = Some(InputBind::Mouse(MouseButton::Left));
+const RIGHT_CLICK: Option<InputBind> = Some(InputBind::Mouse(MouseButton::Right));
+
+/// While the game waits in one of its menus ([`set_menu_pick`]), the mouse's left button is A
+/// there and its right one B, whatever they are bound to in play, and nothing else.
+static MENU_PICK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says whether the game waits in one of its menus (over a button, a save file, the title
+/// screen): the mouse's left button is A and its right one B while it does, and the prompts
+/// show it so.
+pub fn set_menu_pick(on: bool) {
+    MENU_PICK.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether the game waits for a pick in one of its menus ([`set_menu_pick`]).
+pub fn menu_pick() -> bool {
+    MENU_PICK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// [`map`], and with `picking` ([`set_menu_pick`]) the mouse's left button A and its right one
+/// B, and nothing else.
+fn map_picking(settings: &InputSettings, desk: &Desk, pad: Option<&Pad>, picking: bool) -> Remote {
     let mouse = settings.co_star != CoStar::Mouse;
-    let key = |a: Action| settings.keyboard.both(a).into_iter().map(|b| keyboard_value(desk, b, mouse)).fold(0.0, f32::max);
+    let key = |a: Action| {
+        settings.keyboard.both(a).into_iter().filter(|&b| !(picking && (b == LEFT_CLICK || b == RIGHT_CLICK))).map(|b| keyboard_value(desk, b, mouse)).fold(0.0, f32::max)
+    };
     let padv = |a: Action| {
         pad.map_or(0.0, |p| settings.gamepad.both(a).into_iter().map(|b| gamepad_value(p, b, settings)).fold(0.0, f32::max))
     };
@@ -425,6 +454,12 @@ fn map(settings: &InputSettings, desk: &Desk, pad: Option<&Pad>) -> Remote {
         if key(action) > 0.5 || padv(action) >= settings.trigger_threshold {
             remote.buttons |= bit;
         }
+    }
+    if picking && keyboard_value(desk, LEFT_CLICK, mouse) > 0.5 {
+        remote.buttons |= button::A;
+    }
+    if picking && keyboard_value(desk, RIGHT_CLICK, mouse) > 0.5 {
+        remote.buttons |= button::B;
     }
     remote.shake = key(Action::Shake) > 0.5 || padv(Action::Shake) >= settings.trigger_threshold;
 
@@ -805,7 +840,7 @@ impl Host {
         }
         let pad = self.read_pad(true);
         let felt = self.feel.read(self.motion.as_ref(), dt);
-        let mut remote = map(&self.settings, &self.desk, pad.as_ref());
+        let mut remote = map_picking(&self.settings, &self.desk, pad.as_ref(), menu_pick());
         remote.buttons |= std::mem::take(&mut self.tapped) | self.held;
         remote.shake |= std::mem::take(&mut self.tapped_shake) || felt.shake && self.settings.motion_shake;
         // The mouse's taps are the second player's to use up, if that player's remote is
@@ -1433,6 +1468,33 @@ pub fn settings() -> InputSettings {
     with_host(|h| h.settings.clone())
 }
 
+/// The bindings as the game's prompts show them: [`settings`], but while the game waits in a
+/// menu ([`set_menu_pick`]) with the mouse's left button as A there and its right one as B, and
+/// an action they are bound to otherwise shown by its other binding.
+pub fn prompt_settings() -> InputSettings {
+    let mut settings = settings();
+    if menu_pick() && settings.co_star != CoStar::Mouse {
+        picking_bindings(&mut settings.keyboard);
+    }
+    settings
+}
+
+/// `keyboard` as it works while the game waits in a menu: the left button is A's and the right
+/// one B's, and taken from what else they are bound to.
+fn picking_bindings(keyboard: &mut sb4_settings::Bindings<InputBind>) {
+    use sb4_settings::Slot;
+    for action in Action::ALL {
+        for slot in Slot::ALL {
+            let bind = if slot == Slot::Main { keyboard.get(action) } else { keyboard.alt(action) };
+            if bind == LEFT_CLICK || bind == RIGHT_CLICK {
+                keyboard.set_slot(action, slot, None);
+            }
+        }
+    }
+    keyboard.set_slot(Action::A, Slot::Main, LEFT_CLICK);
+    keyboard.set_slot(Action::B, Slot::Main, RIGHT_CLICK);
+}
+
 /// Opens or closes the game's ears: while a menu of the PC port's is open the game reads nothing
 /// held, so working the menu never moves Mario.
 pub fn menu_open(open: bool) {
@@ -1445,6 +1507,36 @@ pub fn menu_open(open: bool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn in_a_menu_the_left_button_picks_and_does_not_go_back() {
+        let s = InputSettings::default();
+        let click = desk(&[], &[MouseButton::Left]);
+        // In play it shoots star bits (B), as bound.
+        assert_eq!(map_picking(&s, &click, None, false).buttons, button::B);
+        // In a menu, it is A and nothing else.
+        assert_eq!(map_picking(&s, &click, None, true).buttons, button::A);
+        // The right button spins in play, and goes back (B) in a menu.
+        let right = desk(&[], &[MouseButton::Right]);
+        assert!(map_picking(&s, &right, None, false).shake);
+        let back = map_picking(&s, &right, None, true);
+        assert_eq!((back.buttons, back.shake), (button::B, false));
+        // The keys keep their bindings: Space is A, Backspace still goes back.
+        assert_eq!(map_picking(&s, &desk(&[Key::Space], &[]), None, true).buttons, button::A);
+        assert_eq!(map_picking(&s, &desk(&[Key::Backspace], &[]), None, true).buttons, button::B);
+    }
+
+    #[test]
+    fn in_a_menu_the_prompts_show_the_mouse_buttons_for_a_and_b() {
+        let mut keyboard = InputSettings::default().keyboard;
+        picking_bindings(&mut keyboard);
+        assert_eq!(keyboard.shown(Action::A), LEFT_CLICK);
+        assert_eq!(keyboard.shown(Action::B), RIGHT_CLICK);
+        assert_eq!(keyboard.alt(Action::A), Some(InputBind::Key(Key::Enter)));
+        assert_eq!(keyboard.alt(Action::B), Some(InputBind::Key(Key::Backspace)));
+        // The spin is shown by its key, E.
+        assert_eq!(keyboard.shown(Action::Shake), Some(InputBind::Key(Key::KeyE)));
+    }
 
     #[test]
     fn two_gamepads_of_one_make_are_known_apart_while_they_stay_connected() {

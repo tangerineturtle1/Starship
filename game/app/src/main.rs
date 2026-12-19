@@ -5,6 +5,7 @@
 extern crate sb4_runtime;
 
 mod hooks;
+mod menus;
 mod messages;
 mod remote;
 mod removed;
@@ -980,8 +981,39 @@ fn announce_leaving(launcher: u32) {
     }
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "macos")]
 fn announce_leaving(_launcher: u32) {}
+
+/// Linux: the same, through the pipe the launcher gave this game (see [`take_launcher_pipe`]).
+#[cfg(not(any(windows, target_os = "macos")))]
+fn announce_leaving(_launcher: u32) {
+    let fd = LAUNCHER_PIPE.load(Ordering::Relaxed);
+    if fd >= 0 {
+        // SAFETY: one byte is written from the one there, to a pipe of this program's own. (Rust's
+        // programs ignore the signal of a pipe that nobody reads: the call just fails.)
+        unsafe { libc::write(fd, b"r".as_ptr().cast(), 1) };
+    }
+}
+
+/// Linux: the writing end of the launcher's pipe, or -1.
+#[cfg(not(any(windows, target_os = "macos")))]
+static LAUNCHER_PIPE: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
+
+/// Linux: takes the pipe the launcher gave this game, if it did (see
+/// [`sb4_settings::LAUNCHER_PIPE`]). It stays this program's own: one started from here that held
+/// it too would keep the launcher from seeing this one end.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn take_launcher_pipe() {
+    let Some(fd) = std::env::var(sb4_settings::LAUNCHER_PIPE).ok().and_then(|fd| fd.parse::<libc::c_int>().ok()).filter(|&fd| fd > 2) else { return };
+    // SAFETY: the calls only ask about the descriptor, and mark it; the structure is plain data.
+    unsafe {
+        let mut kind: libc::stat = std::mem::zeroed();
+        let pipe = libc::fstat(fd, &mut kind) == 0 && kind.st_mode & libc::S_IFMT == libc::S_IFIFO;
+        if pipe && libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) == 0 {
+            LAUNCHER_PIPE.store(fd, Ordering::Relaxed);
+        }
+    }
+}
 
 impl sb4_render::MenuHost for MenuHost {
     fn apply(&self, before: &sb4_settings::Settings, after: &sb4_settings::Settings) {
@@ -1082,7 +1114,8 @@ impl sb4_render::MenuHost for MenuHost {
         }
         // Started on its own, or the launcher has been closed since: the same program with
         // the same options, once more.
-        let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(std::env::args_os().skip(1)).spawn());
+        // (The launcher's pipe, if there was one, ends with this process.)
+        let started = std::env::current_exe().and_then(|exe| std::process::Command::new(exe).args(std::env::args_os().skip(1)).env_remove(sb4_settings::LAUNCHER_PIPE).spawn());
         match started {
             Ok(_) => {
                 eprintln!("restarting: the game was started again");
@@ -1379,6 +1412,16 @@ impl Start {
 }
 
 fn main() -> ExitCode {
+    // AMD Anti-Lag on Linux: Mesa before 26.3 has it as a Vulkan layer of its own, which is off
+    // unless this is set (from 26.3 the driver has it itself, and where there is no such layer
+    // this does nothing). Low latency can be turned on in the game's menu, so the layer is there
+    // from the start; it does nothing until the game calls it. A value the player set is kept,
+    // and `DISABLE_LAYER_MESA_ANTI_LAG=1` still keeps the layer out.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("ENABLE_LAYER_MESA_ANTI_LAG").is_none() {
+        // SAFETY: the first thing the program does, before any thread is started.
+        unsafe { std::env::set_var("ENABLE_LAYER_MESA_ANTI_LAG", "1") };
+    }
     let options = match parse_options() {
         Ok(o) => o,
         Err(e) => {
@@ -1388,6 +1431,15 @@ fn main() -> ExitCode {
     };
     sb4_hw::diag::VERBOSITY.store(options.verbosity, std::sync::atomic::Ordering::Relaxed);
     sb4_hw::diag::milestone("arguments read");
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        take_launcher_pipe();
+        // SDL's gamepads would take Ctrl+C and the system's request to end for themselves, and
+        // hand them to a window, which a headless run has not: there they end the program.
+        if options.headless {
+            sb4_sdl::hint(c"SDL_NO_SIGNAL_HANDLERS", c"1");
+        }
+    }
 
     // Controls and the game folder come from the launcher's settings (its default file unless
     // one is named).

@@ -380,6 +380,10 @@ const QUERIES: u32 = 6;
 
 /// Compiled from `shaders/uber.wgsl` by `cargo run -p sb4-shaders`.
 static SHADER: &[u8] = include_bytes!("../shaders/uber.spv");
+/// The same for the generic pipelines, and for materials of few texture stages: each has only
+/// what its pipelines run, which is all the driver has to take in (see `tev_combine` there).
+static SHADER_GENERIC: &[u8] = include_bytes!("../shaders/uber_generic.spv");
+static SHADER_FEW_STAGES: &[u8] = include_bytes!("../shaders/uber_few.spv");
 /// Compiled from `shaders/copy.wgsl` the same way.
 static COPY_SHADER: &[u8] = include_bytes!("../shaders/copy.spv");
 /// And from `shaders/present.wgsl`.
@@ -865,7 +869,10 @@ impl Heap {
 /// What the commands recorded so far have set, so that a draw sets only what differs.
 #[derive(Default)]
 struct Bound {
+    /// The pipeline bound, by its key as [`Renderer::shape`] leaves it.
     pipeline: Option<(PipelineKey, vk::Pipeline)>,
+    /// With dynamic blend state, what the blend state set was made from.
+    blend: Option<BlendInputs>,
     textures: Option<[TextureBinding; 8]>,
     /// The image views and samplers pushed for the eight texture units (while `textures` is
     /// set: before that nothing is pushed yet, the register words' buffer neither).
@@ -1130,12 +1137,63 @@ enum SpecMode {
     Generic,
 }
 
+/// How often a Wayland compositor's wish for another swapchain is followed (see
+/// [`Renderer::suboptimal`]).
+#[cfg(not(any(windows, target_os = "macos")))]
+const HINT_EVERY: Duration = Duration::from_secs(10);
+
+/// The uber shader's builds.
+#[derive(Clone, Copy)]
+struct UberShaders {
+    /// For the pipelines of no one material.
+    generic: vk::ShaderModule,
+    /// For the materials of [`specialize::FEW_STAGES`] texture stages at most, and of more.
+    few_stages: vk::ShaderModule,
+    all_stages: vk::ShaderModule,
+}
+
+impl UberShaders {
+    fn new(d: &ash::Device) -> Result<UberShaders> {
+        let mut made = Vec::with_capacity(3);
+        for bytes in [SHADER_GENERIC, SHADER_FEW_STAGES, SHADER] {
+            let module = ash::util::read_spv(&mut std::io::Cursor::new(bytes))
+                .map_err(|e| format!("read shader: {e}"))
+                .and_then(|code| unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }.map_err(vk_err("create shader module")));
+            match module {
+                Ok(module) => made.push(module),
+                Err(e) => {
+                    for module in made {
+                        unsafe { d.destroy_shader_module(module, None) };
+                    }
+                    return Err(e);
+                }
+            }
+        }
+        Ok(UberShaders { generic: made[0], few_stages: made[1], all_stages: made[2] })
+    }
+
+    /// The build for a pipeline specialised to `words`, or for a generic one.
+    fn of(&self, words: Option<&Words>) -> vk::ShaderModule {
+        match words.map(specialize::stages) {
+            None => self.generic,
+            Some(n) if n <= specialize::FEW_STAGES => self.few_stages,
+            Some(_) => self.all_stages,
+        }
+    }
+
+    fn destroy(&self, d: &ash::Device) {
+        for module in [self.generic, self.few_stages, self.all_stages] {
+            unsafe { d.destroy_shader_module(module, None) };
+        }
+    }
+}
+
 /// What making a pipeline takes: handles that stay valid as long as the renderer, so that it
 /// can be done on any thread.
 struct Builder {
     device: ash::Device,
     layout: vk::PipelineLayout,
-    shader: vk::ShaderModule,
+    shaders: UberShaders,
     samples: vk::SampleCountFlags,
     /// The render target's colour format, and whether it is an HDR one.
     color_format: vk::Format,
@@ -1145,89 +1203,43 @@ struct Builder {
     /// The depth test is on in the pipelines whose pixel shader writes depth instead of dynamic
     /// (see `Gpu::static_depth_test`).
     static_depth_test: bool,
+    /// Blend state is set while drawing (see [`crate::gpu::Gpu::dynamic_blend`]): a pipeline is
+    /// made without it and serves every blend mode.
+    dynamic_blend: bool,
+}
+
+/// The blend state of a draw's colour attachments (see [`Builder::blend_state`]).
+struct BlendState {
+    attachments: [vk::PipelineColorBlendAttachmentState; 3],
+    /// How many attachments the render target has.
+    count: usize,
+    /// The logic operation, where one replaces blending.
+    logic: Option<vk::LogicOp>,
+}
+
+/// What of a [`PipelineKey`] its blend state is made from (see [`Builder::blend_state`]): what
+/// [`Bound`] compares to set it again only when it differs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct BlendInputs {
+    blend: u32,
+    has_alpha: bool,
+    ceiling: bool,
+    cover: bool,
+    motion: u8,
+}
+
+impl BlendInputs {
+    fn of(key: &PipelineKey) -> Self {
+        BlendInputs { blend: key.blend, has_alpha: key.has_alpha, ceiling: key.ceiling, cover: key.cover, motion: key.motion }
+    }
 }
 
 impl Builder {
-    /// The pipeline for `key`, with the shader specialised to `words` or, without them, generic,
-    /// compiled with the help of `cache` and kept in it.
-    fn build(&self, key: &PipelineKey, words: Option<&Words>, cache: vk::PipelineCache) -> Result<vk::Pipeline> {
-        // The shader's constants: 0 is its generic switch, which a specialised pipeline leaves off, and the
-        // words follow. A generic pipeline has the defaults.
-        let mut constants = [0u32; specialize::WORDS + 1];
-        if let Some(words) = words {
-            constants[1..].copy_from_slice(words);
-        }
-        let entries: Vec<vk::SpecializationMapEntry> =
-            (0..constants.len() as u32).map(|id| vk::SpecializationMapEntry { constant_id: id, offset: 4 * id, size: 4 }).collect();
-        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(constants.as_ptr().cast(), constants.len() * 4) };
-        let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(bytes);
-        let mut vertex = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(self.shader).name(match key.topology {
-            Topology::Triangles => c"vs_main",
-            Topology::Lines => c"vs_line",
-            Topology::Points => c"vs_point",
-        });
+    /// How a draw with `key` blends into its colour attachments: made into its pipeline, or,
+    /// with dynamic blend state, set as it is drawn.
+    fn blend_state(&self, key: &PipelineKey) -> BlendState {
         let b = key.blend;
         let motion_out = key.motion == MOTION_SOLID;
-        let mut fragment = vk::PipelineShaderStageCreateInfo::default()
-            .stage(vk::ShaderStageFlags::FRAGMENT)
-            .module(self.shader)
-            .name(match key {
-                PipelineKey { cover: true, .. } => c"fs_cover",
-                PipelineKey { motion: MOTION_PASS, .. } => c"fs_motion_pass",
-                PipelineKey { depth_from_texture: true, .. } if motion_out => c"fs_ztex_motion",
-                PipelineKey { depth_from_texture: true, .. } => c"fs_ztex",
-                PipelineKey { cutout: true, traced: true, .. } => c"fs_traced_cutout",
-                PipelineKey { cutout: true, .. } => c"fs_cutout",
-                PipelineKey { traced: true, .. } if motion_out => c"fs_traced_motion",
-                PipelineKey { traced: true, .. } => c"fs_traced",
-                _ if motion_out => c"fs_main_motion",
-                _ => c"fs_main",
-            });
-        if words.is_some() {
-            vertex = vertex.specialization_info(&specialization);
-            fragment = fragment.specialization_info(&specialization);
-        }
-        let stages = [vertex, fragment];
-        // A line's shader also reads the vertex after its own, the segment's other end: the same
-        // buffer bound again, a vertex on.
-        let binding = |n: u32| vk::VertexInputBindingDescription::default().binding(n).stride(VERTEX_SIZE as u32).input_rate(vk::VertexInputRate::VERTEX);
-        let bindings = [binding(0), binding(1)];
-        let bindings = &bindings[..if key.topology == Topology::Lines { 2 } else { 1 }];
-        let attr = |location: u32, format: vk::Format, offset: u32| {
-            vk::VertexInputAttributeDescription::default().location(location).binding(0).format(format).offset(offset)
-        };
-        let f3 = vk::Format::R32G32B32_SFLOAT;
-        let f4 = vk::Format::R32G32B32A32_SFLOAT;
-        let attributes = [
-            attr(0, f3, 0),
-            attr(1, f3, 12),
-            attr(2, f3, 24),
-            attr(3, f3, 36),
-            attr(4, vk::Format::R8G8B8A8_UNORM, 48),
-            attr(5, vk::Format::R8G8B8A8_UNORM, 52),
-            attr(6, f4, 56),
-            attr(7, f4, 72),
-            attr(8, f4, 88),
-            attr(9, f4, 104),
-            attr(10, vk::Format::R8G8B8A8_UINT, 120),
-            attr(11, vk::Format::R8G8B8A8_UINT, 124),
-            attr(12, vk::Format::R8G8B8A8_UINT, 128),
-            // The other end's position and position matrix.
-            attr(13, f3, 0).binding(1),
-            attr(14, vk::Format::R8G8B8A8_UINT, 120).binding(1),
-        ];
-        let attributes = &attributes[..if key.topology == Topology::Lines { 15 } else { 13 }];
-        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
-            .vertex_binding_descriptions(bindings)
-            .vertex_attribute_descriptions(attributes);
-        // Lines and points come as the triangles of their rectangles (see `vertex::primitive`).
-        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
-        let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
-        let raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
-        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(self.samples);
-        let depth_test_kept = depth_test_kept(self.static_depth_test, *key);
-        let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(depth_test_kept);
-
         let blend_on = b & 1 != 0;
         let logic_on = b >> 1 & 1 != 0;
         let mut mask = vk::ColorComponentFlags::empty();
@@ -1300,14 +1312,100 @@ impl Builder {
             _ if motion_out => ([attachment, solid(rg), solid(vk::ColorComponentFlags::R)], 3),
             _ => ([attachment, kept, kept], 3),
         };
-        let attachments = &attachments[..count];
         let logic = b >> 12 & 0xF;
-        let mut blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(attachments);
         // (Not in the pass that writes motion alone: a logic operation turns off all blending.)
-        if !blend_on && logic_on && logic != 3 && self.logic_op && key.motion != MOTION_PASS && !key.cover {
-            blend = blend.logic_op_enable(true).logic_op(vk::LogicOp::from_raw(logic as i32));
+        let logic = (!blend_on && logic_on && logic != 3 && self.logic_op && key.motion != MOTION_PASS && !key.cover)
+            .then(|| vk::LogicOp::from_raw(logic as i32));
+        BlendState { attachments, count, logic }
+    }
+
+    /// The pipeline for `key`, with the shader specialised to `words` or, without them, generic,
+    /// compiled with the help of `cache` and kept in it.
+    fn build(&self, key: &PipelineKey, words: Option<&Words>, cache: vk::PipelineCache) -> Result<vk::Pipeline> {
+        // The shader's constants: 0 is its generic switch, which a specialised pipeline leaves off, and the
+        // words follow. A generic pipeline has the defaults.
+        let mut constants = [0u32; specialize::WORDS + 1];
+        if let Some(words) = words {
+            constants[1..].copy_from_slice(words);
         }
-        let dynamic_states = [
+        let entries: Vec<vk::SpecializationMapEntry> =
+            (0..constants.len() as u32).map(|id| vk::SpecializationMapEntry { constant_id: id, offset: 4 * id, size: 4 }).collect();
+        let bytes: &[u8] = unsafe { std::slice::from_raw_parts(constants.as_ptr().cast(), constants.len() * 4) };
+        let specialization = vk::SpecializationInfo::default().map_entries(&entries).data(bytes);
+        let shader = self.shaders.of(words);
+        let mut vertex = vk::PipelineShaderStageCreateInfo::default().stage(vk::ShaderStageFlags::VERTEX).module(shader).name(match key.topology {
+            Topology::Triangles => c"vs_main",
+            Topology::Lines => c"vs_line",
+            Topology::Points => c"vs_point",
+        });
+        let motion_out = key.motion == MOTION_SOLID;
+        let mut fragment = vk::PipelineShaderStageCreateInfo::default()
+            .stage(vk::ShaderStageFlags::FRAGMENT)
+            .module(shader)
+            .name(match key {
+                PipelineKey { cover: true, .. } => c"fs_cover",
+                PipelineKey { motion: MOTION_PASS, .. } => c"fs_motion_pass",
+                PipelineKey { depth_from_texture: true, .. } if motion_out => c"fs_ztex_motion",
+                PipelineKey { depth_from_texture: true, .. } => c"fs_ztex",
+                PipelineKey { cutout: true, traced: true, .. } => c"fs_traced_cutout",
+                PipelineKey { cutout: true, .. } => c"fs_cutout",
+                PipelineKey { traced: true, .. } if motion_out => c"fs_traced_motion",
+                PipelineKey { traced: true, .. } => c"fs_traced",
+                _ if motion_out => c"fs_main_motion",
+                _ => c"fs_main",
+            });
+        if words.is_some() {
+            vertex = vertex.specialization_info(&specialization);
+            fragment = fragment.specialization_info(&specialization);
+        }
+        let stages = [vertex, fragment];
+        // A line's shader also reads the vertex after its own, the segment's other end: the same
+        // buffer bound again, a vertex on.
+        let binding = |n: u32| vk::VertexInputBindingDescription::default().binding(n).stride(VERTEX_SIZE as u32).input_rate(vk::VertexInputRate::VERTEX);
+        let bindings = [binding(0), binding(1)];
+        let bindings = &bindings[..if key.topology == Topology::Lines { 2 } else { 1 }];
+        let attr = |location: u32, format: vk::Format, offset: u32| {
+            vk::VertexInputAttributeDescription::default().location(location).binding(0).format(format).offset(offset)
+        };
+        let f3 = vk::Format::R32G32B32_SFLOAT;
+        let f4 = vk::Format::R32G32B32A32_SFLOAT;
+        let attributes = [
+            attr(0, f3, 0),
+            attr(1, f3, 12),
+            attr(2, f3, 24),
+            attr(3, f3, 36),
+            attr(4, vk::Format::R8G8B8A8_UNORM, 48),
+            attr(5, vk::Format::R8G8B8A8_UNORM, 52),
+            attr(6, f4, 56),
+            attr(7, f4, 72),
+            attr(8, f4, 88),
+            attr(9, f4, 104),
+            attr(10, vk::Format::R8G8B8A8_UINT, 120),
+            attr(11, vk::Format::R8G8B8A8_UINT, 124),
+            attr(12, vk::Format::R8G8B8A8_UINT, 128),
+            // The other end's position and position matrix.
+            attr(13, f3, 0).binding(1),
+            attr(14, vk::Format::R8G8B8A8_UINT, 120).binding(1),
+        ];
+        let attributes = &attributes[..if key.topology == Topology::Lines { 15 } else { 13 }];
+        let vertex_input = vk::PipelineVertexInputStateCreateInfo::default()
+            .vertex_binding_descriptions(bindings)
+            .vertex_attribute_descriptions(attributes);
+        // Lines and points come as the triangles of their rectangles (see `vertex::primitive`).
+        let assembly = vk::PipelineInputAssemblyStateCreateInfo::default().topology(vk::PrimitiveTopology::TRIANGLE_LIST);
+        let viewport = vk::PipelineViewportStateCreateInfo::default().viewport_count(1).scissor_count(1);
+        let raster = vk::PipelineRasterizationStateCreateInfo::default().polygon_mode(vk::PolygonMode::FILL).line_width(1.0);
+        let multisample = vk::PipelineMultisampleStateCreateInfo::default().rasterization_samples(self.samples);
+        let depth_test_kept = depth_test_kept(self.static_depth_test, *key);
+        let depth = vk::PipelineDepthStencilStateCreateInfo::default().depth_test_enable(depth_test_kept);
+
+        let state = self.blend_state(key);
+        let attachments = &state.attachments[..state.count];
+        let mut blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(attachments);
+        if let Some(op) = state.logic {
+            blend = blend.logic_op_enable(true).logic_op(op);
+        }
+        let mut dynamic_states = vec![
             vk::DynamicState::VIEWPORT,
             vk::DynamicState::SCISSOR,
             vk::DynamicState::CULL_MODE,
@@ -1317,10 +1415,22 @@ impl Builder {
             vk::DynamicState::DEPTH_TEST_ENABLE,
         ];
         // (The depth test last, to be left out where it stays in the pipeline.)
-        let dynamic_states = &dynamic_states[..dynamic_states.len() - usize::from(depth_test_kept)];
-        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(dynamic_states);
+        if depth_test_kept {
+            dynamic_states.pop();
+        }
+        if self.dynamic_blend {
+            dynamic_states.extend([
+                vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
+                vk::DynamicState::COLOR_BLEND_EQUATION_EXT,
+                vk::DynamicState::COLOR_WRITE_MASK_EXT,
+            ]);
+            if self.logic_op {
+                dynamic_states.extend([vk::DynamicState::LOGIC_OP_ENABLE_EXT, vk::DynamicState::LOGIC_OP_EXT]);
+            }
+        }
+        let dynamic = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&dynamic_states);
         let color_formats = [self.color_format, upscale::MOTION_FORMAT, upscale::REACTIVE_FORMAT];
-        let color_formats = &color_formats[..count];
+        let color_formats = &color_formats[..state.count];
         let mut rendering =
             vk::PipelineRenderingCreateInfo::default().color_attachment_formats(color_formats).depth_attachment_format(DEPTH_FORMAT);
         let info = vk::GraphicsPipelineCreateInfo::default()
@@ -1649,6 +1759,12 @@ pub struct Renderer {
     /// was last asked to signal it with.
     reflex_start: vk::Semaphore,
     reflex_frames: u64,
+    /// AMD Anti-Lag: the number of the last frame started with it (both of a frame's calls
+    /// carry it), whether it is on (so the driver is told when it goes off), and the frame whose
+    /// present has yet to be marked.
+    anti_lag_frames: u64,
+    anti_lag_now: bool,
+    anti_lag_unpresented: Option<u64>,
     /// Streamline, where its Reflex is used in place of the game's (with DLSS frame generation).
     streamline: Option<std::rc::Rc<crate::kits::dlss::Dlss>>,
     /// Vsync at half rate: when the next frame may be handed to the screen.
@@ -1726,6 +1842,11 @@ pub struct Renderer {
     epoch: u64,
     window: (u32, u32),
     recreate: bool,
+    /// Nothing of the window shows (see [`Renderer::set_unseen`]).
+    unseen: bool,
+    /// When the compositor's last wish for another swapchain was followed.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    hint_taken: Option<Instant>,
     settings: Settings,
     pool: vk::CommandPool,
     frames: Vec<PerFrame>,
@@ -1750,7 +1871,7 @@ pub struct Renderer {
     setup_cmd: vk::CommandBuffer,
     set_layout: vk::DescriptorSetLayout,
     layout: vk::PipelineLayout,
-    shader: vk::ShaderModule,
+    shaders: UberShaders,
     cache: vk::PipelineCache,
     /// The compiling threads' own cache, which they share (none without them).
     compiler_caches: Vec<vk::PipelineCache>,
@@ -2120,7 +2241,7 @@ fn reflex_of(settings: &Settings) -> Option<bool> {
 /// The present, by its number, that the next frame waits to see on screen before it begins, once
 /// `presented` have been handed over (`None`: none yet, or it waits for none). With vsync, the
 /// one before the last, so one frame waits queued behind the one on screen; at half rate, the
-/// last itself. The Mac's low latency (`just_in_time`) waits for the last itself with vsync on,
+/// last itself. The game's own low latency (`just_in_time`) waits for the last itself with vsync on,
 /// so the frame begins as the screen takes the one before and none waits in a queue. With vsync
 /// off there is no refresh to begin just before: it keeps a frame ahead of the screen and no
 /// more, as vsync does, so the game's lead stays short without the card idling for it.
@@ -2706,9 +2827,7 @@ impl Renderer {
             d.create_pipeline_layout(&vk::PipelineLayoutCreateInfo::default().set_layouts(&set_layouts).push_constant_ranges(&ranges), None)
         }
         .map_err(vk_err("create pipeline layout"))?;
-        let code = ash::util::read_spv(&mut std::io::Cursor::new(SHADER)).map_err(|e| format!("read shader: {e}"))?;
-        let shader = unsafe { d.create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None) }
-            .map_err(vk_err("create shader module"))?;
+        let shaders = UberShaders::new(&d)?;
         let cache_path = settings.cache_dir.as_ref().map(|dir| dir.join("pipelines.bin"));
         let saved = cache_path.as_ref().map(|path| specialize::load_cache(path, &gpu.cache_id, SHADER)).unwrap_or_default();
         let cache_read = saved.guarded;
@@ -2725,7 +2844,7 @@ impl Renderer {
             Ok("generic") => SpecMode::Generic,
             _ => SpecMode::Background,
         };
-        let builder = Arc::new(Builder { device: d.clone(), layout, shader, samples, color_format: color.format(), hdr: color == Color::Hdr, logic_op: gpu.logic_op, static_depth_test: gpu.static_depth_test });
+        let builder = Arc::new(Builder { device: d.clone(), layout, shaders, samples, color_format: color.format(), hdr: color == Color::Hdr, logic_op: gpu.logic_op, static_depth_test: gpu.static_depth_test, dynamic_blend: gpu.dynamic_blend.is_some() });
         let compilers = match spec {
             SpecMode::Generic => 0,
             SpecMode::Background | SpecMode::Wait => Pool::threads(),
@@ -2746,11 +2865,18 @@ impl Renderer {
             None => vk::Semaphore::null(),
         };
         // (Where it does, the swapchain says so as Reflex comes on.)
-        if settings.reflex != sb4_settings::Reflex::Off && gpu.low_latency.is_none() && streamline.is_none() && !gpu.paces_just_in_time() {
+        if settings.reflex != sb4_settings::Reflex::Off
+            && gpu.low_latency.is_none()
+            && gpu.anti_lag.is_none()
+            && streamline.is_none()
+            && !gpu.paces_just_in_time()
+        {
             if cfg!(target_os = "macos") {
-                eprintln!("[render] low latency is on in the settings, but this Vulkan driver has no present wait");
+                eprintln!("[render] low latency is on in the settings, but this Vulkan driver has no present wait: it is turned off");
+            } else if cfg!(target_os = "linux") {
+                eprintln!("[render] low latency is on in the settings, but this graphics card's driver has neither NVIDIA Reflex nor AMD Anti-Lag: it is turned off");
             } else {
-                eprintln!("[render] Reflex is on in the settings, but this graphics card or its driver does not have it");
+                eprintln!("[render] Reflex is on in the settings, but this graphics card or its driver does not have it: it is turned off");
             }
         }
 
@@ -2823,6 +2949,9 @@ impl Renderer {
             dump_screen: std::env::var_os("SB4_DUMP_SCREEN").is_some(),
             reflex_start,
             reflex_frames: 0,
+            anti_lag_frames: 0,
+            anti_lag_now: false,
+            anti_lag_unpresented: None,
             streamline,
             half_rate_hold: None,
             upscale,
@@ -2860,6 +2989,9 @@ impl Renderer {
             epoch: 0,
             window: size,
             recreate: false,
+            unseen: false,
+            #[cfg(not(any(windows, target_os = "macos")))]
+            hint_taken: None,
             settings,
             pool,
             frames,
@@ -2874,7 +3006,7 @@ impl Renderer {
             setup_cmd,
             set_layout,
             layout,
-            shader,
+            shaders,
             cache,
             compiler_caches,
             cache_path,
@@ -3582,9 +3714,36 @@ impl Renderer {
         self.gpu.limits.max_image_dimension2_d as usize
     }
 
+    /// The driver says that another swapchain would suit the surface better: it is made again
+    /// before the next frame. On Wayland that is only a hint, as the pictures are shown right (the
+    /// compositor would now rather have them laid out another way, for showing them straight from
+    /// this window or not any more, which changes with whatever comes up over it), and making one
+    /// holds the picture up for two frames: not more often than every [`HINT_EVERY`].
+    fn suboptimal(&mut self) {
+        #[cfg(not(any(windows, target_os = "macos")))]
+        if self.gpu.on_wayland() {
+            if self.recreate || self.hint_taken.is_some_and(|at| at.elapsed() < HINT_EVERY) {
+                return;
+            }
+            self.hint_taken = Some(Instant::now());
+            eprintln!("[render] the desktop would have the pictures another way: the swapchain is made again");
+        }
+        self.recreate = true;
+    }
+
     pub fn resize(&mut self, width: u32, height: u32) {
         self.window = (width, height);
         self.recreate = true;
+    }
+
+    /// The window is covered whole, or on a workspace that does not show (`unseen`), or shows
+    /// again: the game's frames are still drawn meanwhile, as the next may read their copies, but
+    /// none is presented. A Wayland compositor gives a hidden window's pictures back only once it
+    /// shows, and waiting for one would hold the window's thread up until then. The swapchain
+    /// stays, so that the window shows again at once.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    pub fn set_unseen(&mut self, unseen: bool) {
+        self.unseen = unseen;
     }
 
     /// HDR was turned on or off for the window's screen, or the window is on another: what the
@@ -3669,6 +3828,7 @@ impl Renderer {
     /// The pipeline for `key`: its own when its material's has been made, otherwise the generic
     /// one for the same state (made now, once), asking for the material's to be made.
     fn pipeline(&mut self, key: PipelineKey) -> Result<vk::Pipeline> {
+        let key = self.shape(key);
         if let Some(&p) = self.pipelines.get(&key) {
             return Ok(p);
         }
@@ -3729,6 +3889,50 @@ impl Renderer {
         watch::at(stage, || self.wanted.keys().filter(|key| !self.pipelines.contains_key(key) && !self.failed.contains(key)).count());
     }
 
+    /// The key a draw's pipeline is kept by: with dynamic blend state, without what only its
+    /// blend state is made from, so that every blend mode shares one pipeline.
+    fn shape(&self, key: PipelineKey) -> PipelineKey {
+        match self.builder.dynamic_blend {
+            true => PipelineKey { blend: 0, has_alpha: false, ..key },
+            false => key,
+        }
+    }
+
+    /// With dynamic blend state, sets the blend state of a draw with `key` (its whole key, not
+    /// [`Self::shape`]'s), unless it is what is set already.
+    fn set_blend(&self, cmd: vk::CommandBuffer, bound: &mut Bound, key: &PipelineKey) {
+        let Some(dynamic) = &self.gpu.dynamic_blend else { return };
+        let inputs = BlendInputs::of(key);
+        if bound.blend == Some(inputs) {
+            return;
+        }
+        let state = self.builder.blend_state(key);
+        let attachments = &state.attachments[..state.count];
+        let enables: Vec<vk::Bool32> = attachments.iter().map(|a| a.blend_enable).collect();
+        let equations: Vec<vk::ColorBlendEquationEXT> = attachments
+            .iter()
+            .map(|a| vk::ColorBlendEquationEXT {
+                src_color_blend_factor: a.src_color_blend_factor,
+                dst_color_blend_factor: a.dst_color_blend_factor,
+                color_blend_op: a.color_blend_op,
+                src_alpha_blend_factor: a.src_alpha_blend_factor,
+                dst_alpha_blend_factor: a.dst_alpha_blend_factor,
+                alpha_blend_op: a.alpha_blend_op,
+            })
+            .collect();
+        let masks: Vec<vk::ColorComponentFlags> = attachments.iter().map(|a| a.color_write_mask).collect();
+        unsafe {
+            dynamic.eds3.cmd_set_color_blend_enable(cmd, 0, &enables);
+            dynamic.eds3.cmd_set_color_blend_equation(cmd, 0, &equations);
+            dynamic.eds3.cmd_set_color_write_mask(cmd, 0, &masks);
+            if let Some(eds2) = &dynamic.eds2 {
+                dynamic.eds3.cmd_set_logic_op_enable(cmd, state.logic.is_some());
+                eds2.cmd_set_logic_op(cmd, state.logic.unwrap_or(vk::LogicOp::COPY));
+            }
+        }
+        bound.blend = Some(inputs);
+    }
+
     /// Has the generic pipelines for the kinds of draw the game makes made in the background
     /// (those not made or asked for yet: again as path tracing is turned on).
     fn make_ahead(&mut self) {
@@ -3763,7 +3967,12 @@ impl Renderer {
             let plain = PipelineKey { motion: 0, ..key };
             let ui = (with_motion && (depth_from_texture || hud_kind(blend) != 0) && !split_off()).then_some(plain);
             let over = [ui, ui.filter(|k| self.cover_wanted() && !k.depth_from_texture).map(|k| PipelineKey { cover: true, ..k }), ui.filter(|_| hdr && adds_light(blend)).map(|k| PipelineKey { ceiling: true, ..k })];
-            for key in [Some(key), more[0], more[1], cover].into_iter().chain(lit).chain(ceiling).chain(over).flatten() {
+            // With dynamic blend state, each such pipeline serves every blend mode, and is made for
+            // lines and points too.
+            let topologies: &[Topology] = if self.builder.dynamic_blend { &[Topology::Triangles, Topology::Lines, Topology::Points] } else { &[topology] };
+            let keys = [Some(key), more[0], more[1], cover].into_iter().chain(lit).chain(ceiling).chain(over).flatten();
+            for key in keys.flat_map(|k| topologies.iter().map(move |&topology| PipelineKey { topology, ..k })) {
+                let key = self.shape(key);
                 if self.pipelines.contains_key(&key) || self.wanted.contains_key(&key) {
                     continue;
                 }
@@ -4979,7 +5188,7 @@ impl Renderer {
         // The waits for the screen before it (Reflex's sleep, the image): not what the picture
         // costs (see `picture_cost`).
         let mut paced = Duration::ZERO;
-        if game && show && frame.commands.iter().any(|c| matches!(c, Command::Present { .. })) {
+        if game && show && !self.unseen && frame.commands.iter().any(|c| matches!(c, Command::Present { .. })) {
             // Reflex: the frame starts when the driver says, just in time for the graphics
             // card to take it, so none waits in a queue.
             let sleeping = Instant::now();
@@ -5006,7 +5215,7 @@ impl Renderer {
                     Ok((index, suboptimal)) => {
                         target = Some(index);
                         if suboptimal {
-                            self.recreate = true;
+                            self.suboptimal();
                         }
                     }
                     Err(e) => match display_changed(e) {
@@ -5619,6 +5828,7 @@ impl Renderer {
         }
         self.turn_to(Stage::Presenting);
         let presenting = Instant::now();
+        let mut hinted = false;
         if let (Some(index), Some(sc)) = (target, &mut self.swapchain) {
             let swapchains = [sc.handle];
             let indices = [index];
@@ -5650,6 +5860,9 @@ impl Renderer {
                 let marker = vk::SetLatencyMarkerInfoNV::default().present_id(sc.presented).marker(vk::LatencyMarkerNV::PRESENT_START);
                 unsafe { low_latency.set_latency_marker(sc.handle, &marker) };
             }
+            if let (Some(frame), Some(anti_lag)) = (self.anti_lag_unpresented.take(), &self.gpu.anti_lag) {
+                anti_lag.mark(crate::anti_lag::Stage::Present, frame);
+            }
             let generated = self.framegen.as_mut().is_some_and(|framegen| framegen.presenting(sc));
             let queued = self.gpu.present(sc, &info);
             if let Some(waiting) = waiting {
@@ -5657,7 +5870,7 @@ impl Renderer {
             }
             let handed_over = match queued {
                 Ok(suboptimal) => {
-                    self.recreate |= suboptimal;
+                    hinted = suboptimal;
                     true
                 }
                 Err(e) => match display_changed(e) {
@@ -5707,6 +5920,9 @@ impl Renderer {
                 self.overlay.presented(total.saturating_sub(waited).as_secs_f32() * 1000.0, waited.as_secs_f32() * 1000.0, draws, triangles, pictures);
                 self.frames[f].timed_at = (queries != vk::QueryPool::null()).then(sb4_perf::now_us);
             }
+        }
+        if hinted {
+            self.suboptimal();
         }
         let presented_in = if target.is_some() { presenting.elapsed() } else { Duration::ZERO };
         if game && target.is_some() {
@@ -5984,6 +6200,7 @@ impl Renderer {
             streamline.begin_frame();
             return;
         }
+        self.anti_lag_sleep();
         let (Some(low_latency), Some(sc)) = (&self.gpu.low_latency, &self.swapchain) else { return };
         if !sc.low_latency {
             return;
@@ -5997,6 +6214,28 @@ impl Renderer {
         let wait = vk::SemaphoreWaitInfo::default().semaphores(&semaphores).values(&values);
         // No longer than a tenth of a second, should the driver never signal it.
         let _ = unsafe { self.gpu.device.wait_semaphores(&wait, 100_000_000) };
+    }
+
+    /// AMD Anti-Lag: where it is on, the driver holds the frame about to start until just in
+    /// time for the graphics card (its sleep is here). Off, the driver is told once. Not with
+    /// NVIDIA's Reflex, nor through FSR frame generation, which presents on its own.
+    fn anti_lag_sleep(&mut self) {
+        let Some(anti_lag) = self.gpu.anti_lag else { return };
+        let wanted = self.settings.reflex != sb4_settings::Reflex::Off
+            && self.gpu.low_latency.is_none()
+            && self.swapchain.as_ref().is_some_and(|sc| sc.fsr.is_none());
+        if wanted {
+            if !self.anti_lag_now {
+                eprintln!("[render] AMD Anti-Lag on");
+            }
+            self.anti_lag_frames += 1;
+            anti_lag.mark(crate::anti_lag::Stage::Input, self.anti_lag_frames);
+            self.anti_lag_unpresented = Some(self.anti_lag_frames);
+        } else if self.anti_lag_now {
+            anti_lag.off();
+            self.anti_lag_unpresented = None;
+        }
+        self.anti_lag_now = wanted;
     }
 
     /// Reflex: tells the driver (or Streamline) where in the frame about to be presented the
@@ -6045,10 +6284,16 @@ impl Renderer {
         self.swapchain.as_ref().map(|_| self.generates_frames())
     }
 
-    /// Whether the graphics card has Reflex Low Latency (its own, or Streamline's), or the Mac's
-    /// low latency, which needs present wait.
+    /// Whether the graphics card has Reflex Low Latency (its own, or Streamline's), or the game
+    /// does it itself ([`Renderer::has_own_low_latency`]).
     pub fn has_reflex(&self) -> bool {
-        self.gpu.low_latency.is_some() || self.streamline.is_some() || self.gpu.paces_just_in_time()
+        self.gpu.low_latency.is_some() || self.streamline.is_some() || self.gpu.anti_lag.is_some() || self.gpu.paces_just_in_time()
+    }
+
+    /// Whether low latency is not NVIDIA's Reflex (so it has no boost): the game's own pacing on a
+    /// Mac, AMD's Anti-Lag on Linux.
+    pub fn has_own_low_latency(&self) -> bool {
+        self.streamline.is_none() && self.gpu.low_latency.is_none() && (self.gpu.paces_just_in_time() || self.gpu.anti_lag.is_some())
     }
 
     /// The settings menu: sharpening (0 to 1), from the next frame.
@@ -6922,6 +7167,18 @@ impl Renderer {
         traced
     }
 
+    /// A pipeline cache for the tracer's compiling threads alone, with all that was saved in it:
+    /// the others' are in use meanwhile, and a driver may hold one for as long as a compilation
+    /// takes (see `specialize`). Put together with them at the end.
+    fn tracer_cache(&mut self) -> vk::PipelineCache {
+        let d = &self.gpu.device;
+        let Ok(cache) = (unsafe { d.create_pipeline_cache(&vk::PipelineCacheCreateInfo::default(), None) }) else { return vk::PipelineCache::null() };
+        // (One that could not be filled compiles what it lacks.)
+        let _ = unsafe { d.merge_pipeline_caches(cache, &[self.cache]) };
+        self.compiler_caches.push(cache);
+        cache
+    }
+
     /// The frame's scene traced, for [`Renderer::trace_frame`] (see there), with the guides of
     /// DLSS Ray Reconstruction and not the game's own denoiser where `reconstruct`.
     #[allow(clippy::too_many_arguments)]
@@ -6937,7 +7194,8 @@ impl Renderer {
         reconstruct: bool,
     ) -> Vec<Traced> {
         if self.tracer.is_none() {
-            match trace::Tracer::new(&self.gpu) {
+            let cache = self.tracer_cache();
+            match trace::Tracer::new(&self.gpu, cache) {
                 Ok(tracer) => self.tracer = Some(tracer),
                 Err(e) => {
                     eprintln!("[render] path tracing is off: {e}");
@@ -7579,7 +7837,7 @@ impl Renderer {
             cover: false,
             traced: matches!(traced, Traced::Lit | Traced::Relit | Traced::SeeThrough { .. }) && self.traced_views.is_some(),
         };
-        let rebind = bound.pipeline.map(|(k, _)| k) != Some(key);
+        let rebind = bound.pipeline.map(|(k, _)| k) != Some(self.shape(key));
         let pipeline = if rebind { self.pipeline(key)? } else { vk::Pipeline::null() };
         // Textures and samplers, when the draw's differ from the last one's.
         let mut views = [self.white.view; 8];
@@ -7604,8 +7862,9 @@ impl Renderer {
                     bound.state = None;
                 }
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
-                bound.pipeline = Some((key, pipeline));
+                bound.pipeline = Some((self.shape(key), pipeline));
             }
+            self.set_blend(cmd, bound, &key);
             let triangles = draw.topology == Topology::Triangles;
             if bound.state != Some((*s, triangles)) {
                 // Only what differs from the draw before is set again (the state's other parts,
@@ -7850,13 +8109,14 @@ impl Renderer {
                 let blocks = Blocks { hdr_units: blocks.hdr_units | 0x100 | source_alpha << 9, ..blocks };
                 let words: &[u8] = std::slice::from_raw_parts((&blocks as *const Blocks).cast(), std::mem::size_of::<Blocks>());
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                self.set_blend(cmd, bound, &key);
                 d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, words);
                 if s.depth & 1 != 0 && s.depth >> 4 & 1 != 0 {
                     d.cmd_set_depth_write_enable(cmd, false);
                     d.cmd_set_depth_compare_op(cmd, vk::CompareOp::EQUAL);
                 }
                 d.cmd_draw_indexed(cmd, draw.index_count, 1, first_index, vertex_offset, 0);
-                bound.pipeline = Some((key, pipeline));
+                bound.pipeline = Some((self.shape(key), pipeline));
                 bound.blocks = Some(blocks);
                 bound.state = None;
             }
@@ -7865,13 +8125,14 @@ impl Renderer {
                 let blocks = Blocks { motion: words.motion, ..blocks };
                 let bytes: &[u8] = std::slice::from_raw_parts((&blocks as *const Blocks).cast(), std::mem::size_of::<Blocks>());
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                self.set_blend(cmd, bound, &key);
                 d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytes);
                 if s.depth & 1 != 0 && s.depth >> 4 & 1 != 0 {
                     d.cmd_set_depth_write_enable(cmd, false);
                     d.cmd_set_depth_compare_op(cmd, vk::CompareOp::EQUAL);
                 }
                 d.cmd_draw_indexed(cmd, draw.index_count, 1, first_index, vertex_offset, 0);
-                bound.pipeline = Some((key, pipeline));
+                bound.pipeline = Some((self.shape(key), pipeline));
                 bound.blocks = Some(blocks);
                 bound.state = None;
             }
@@ -7890,6 +8151,7 @@ impl Renderer {
                 let blocks = Blocks { hdr_units: units, motion: 0, prev_matrices: self.cover_tag, ..blocks };
                 let bytes: &[u8] = std::slice::from_raw_parts((&blocks as *const Blocks).cast(), std::mem::size_of::<Blocks>());
                 d.cmd_bind_pipeline(cmd, vk::PipelineBindPoint::GRAPHICS, pipeline);
+                self.set_blend(cmd, bound, &key);
                 d.cmd_push_constants(cmd, self.layout, vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT, 0, bytes);
                 if halved {
                     let v = halved_viewport([vx * across, vy * down, vw * across, vh * down]);
@@ -7900,7 +8162,7 @@ impl Renderer {
                     d.cmd_set_depth_compare_op(cmd, vk::CompareOp::EQUAL);
                 }
                 d.cmd_draw_indexed(cmd, draw.index_count, 1, first_index, vertex_offset, 0);
-                bound.pipeline = Some((key, pipeline));
+                bound.pipeline = Some((self.shape(key), pipeline));
                 bound.blocks = Some(blocks);
                 bound.state = None;
                 self.cover_dirty = true;
@@ -8053,7 +8315,7 @@ impl Drop for Renderer {
                 d.destroy_pipeline_cache(cache, None);
             }
             d.destroy_semaphore(self.reflex_start, None);
-            d.destroy_shader_module(self.shader, None);
+            self.shaders.destroy(&d);
             d.destroy_pipeline_layout(self.layout, None);
             d.destroy_descriptor_set_layout(self.set_layout, None);
             d.destroy_command_pool(self.pool, None);

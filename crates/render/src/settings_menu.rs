@@ -2087,7 +2087,7 @@ mod tests {
             hdr_active: true,
             screen: Some(sb4_look::hdr::Screen { capable: true, on: true, sdr_white: Some(240.0), peak: Some(1000.0), full_frame: Some(400.0) }),
             gpus: vec!["NVIDIA GeForce RTX 4070 Ti SUPER".into(), "AMD Radeon(TM) Graphics".into()],
-            kits: settings::Kits { reflex: true, fsr: true, xess: true, dlss: true, fsr_frame_generation: true, dlss_frame_generation: true, ray_tracing: true },
+            kits: settings::Kits { reflex: true, own_low_latency: false, fsr: true, xess: true, dlss: true, fsr_frame_generation: true, dlss_frame_generation: true, ray_tracing: true },
         };
         let mut menu = SettingsMenu::new(running, Some(look), 8192);
         let waited = Instant::now();

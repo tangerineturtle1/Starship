@@ -255,8 +255,11 @@ pub struct Host<'a> {
 /// may be there once the game runs. An option whose kit is not there is not shown.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Kits {
-    /// NVIDIA Reflex Low Latency; on a Mac, its low latency mode (needs present wait).
+    /// NVIDIA Reflex Low Latency, or the game's own low latency in its place.
     pub reflex: bool,
+    /// Low latency is not NVIDIA's Reflex, so it has no boost: the game's own pacing on a Mac
+    /// (which needs present wait), AMD's Anti-Lag on Linux with another maker's card.
+    pub own_low_latency: bool,
     /// AMD FSR 3.1's kit was fetched.
     pub fsr: bool,
     /// Intel XeSS's kit was fetched.
@@ -1351,13 +1354,18 @@ impl Pages<'_> {
         );
 
         if host.kits.reflex {
-            // On a Mac it is the game's own pacing, not NVIDIA's, which has no boost to offer.
-            let mac = cfg!(target_os = "macos");
-            let modes: &[Reflex] = if mac { &Reflex::ALL[..2] } else { &Reflex::ALL };
+            // Low latency that is not NVIDIA's (the Mac's own pacing, AMD's Anti-Lag) has no boost.
+            let own = host.kits.own_low_latency;
+            let modes: &[Reflex] = if own { &Reflex::ALL[..2] } else { &Reflex::ALL };
             let labels: Vec<&str> = modes.iter().map(|m| m.label()).collect();
-            let shown = if mac && graphics.reflex == Reflex::Boost { Reflex::On } else { graphics.reflex };
+            let shown = if own && graphics.reflex == Reflex::Boost { Reflex::On } else { graphics.reflex };
             let current = modes.iter().position(|m| *m == shown);
-            let (name, note) = if mac {
+            let (name, note) = if own && !cfg!(target_os = "macos") {
+                (
+                    "Low latency",
+                    "AMD Anti-Lag: the driver starts each frame just in time for the graphics card, so what you do shows sooner.",
+                )
+            } else if own {
                 (
                     "Low latency",
                     "Keeps the fewest frames queued and starts each just in time for the screen, so what you do shows sooner. With VSync off, one frame at most is kept ahead. It needs a MoltenVK that can wait for a present, as recent ones can.",

@@ -1521,10 +1521,26 @@ fn pick_native(kind: Pick, start: Option<&Path>, frame: &eframe::Frame) -> Optio
 #[cfg(not(any(windows, target_os = "macos")))]
 fn linux_picker_found() -> bool {
     let path = std::env::var_os("PATH");
-    ["zenity", "kdialog"].iter().any(|name| build::find_on_path(name, path.as_deref()).is_some())
+    portal_picks_files() || ["zenity", "kdialog"].iter().any(|name| build::find_on_path(name, path.as_deref()).is_some())
 }
 
-/// The desktop's file picker: GNOME's zenity, else KDE's kdialog.
+/// Whether the desktop's portal (xdg-desktop-portal) is installed with a part that picks files,
+/// which not every desktop's has: Hyprland's, for one, leaves it to GTK's beside it.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn portal_picks_files() -> bool {
+    let dirs = std::env::var_os("XDG_DATA_DIRS").filter(|dirs| !dirs.is_empty()).unwrap_or_else(|| "/usr/local/share:/usr/share".into());
+    let dirs: Vec<PathBuf> = std::env::split_paths(&dirs).chain([PathBuf::from("/usr/share")]).collect();
+    portal_in(&dirs)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn portal_in(dirs: &[PathBuf]) -> bool {
+    let service = dirs.iter().any(|dir| dir.join("dbus-1/services/org.freedesktop.portal.Desktop.service").is_file());
+    let parts = dirs.iter().filter_map(|dir| std::fs::read_dir(dir.join("xdg-desktop-portal/portals")).ok()).flatten().flatten();
+    service && parts.into_iter().any(|part| std::fs::read_to_string(part.path()).is_ok_and(|text| text.contains("org.freedesktop.impl.portal.FileChooser")))
+}
+
+/// The desktop's file picker: its portal's, else GNOME's zenity, else KDE's kdialog.
 #[cfg(not(any(windows, target_os = "macos")))]
 fn pick_linux(kind: Pick, start: Option<&Path>) -> Option<PathBuf> {
     let path = std::env::var_os("PATH");
@@ -1536,6 +1552,14 @@ fn pick_linux(kind: Pick, start: Option<&Path>) -> Option<PathBuf> {
         Pick::Key => "The Wii common key",
         Pick::Folder => "Where FaceShip goes",
     };
+    if portal_picks_files() {
+        let mut dialog = rfd::FileDialog::new().set_title(title).set_directory(&start);
+        if kind == Pick::Image {
+            let both: Vec<String> = setup::IMAGE_EXTENSIONS.iter().flat_map(|e| [e.to_string(), e.to_ascii_uppercase()]).collect();
+            dialog = dialog.add_filter("Disc images", &both).add_filter("All files", &["*"]);
+        }
+        return if folder { dialog.pick_folder() } else { dialog.pick_file() };
+    }
     let patterns: Vec<String> = setup::IMAGE_EXTENSIONS.iter().flat_map(|e| [format!("*.{e}"), format!("*.{}", e.to_ascii_uppercase())]).collect();
     let mut command = if build::find_on_path("zenity", path.as_deref()).is_some() {
         let mut zenity = Command::new("zenity");
@@ -1569,6 +1593,22 @@ fn pick_linux(kind: Pick, start: Option<&Path>) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_portal_is_asked_only_where_a_part_of_it_picks_files() {
+        let dir = std::env::temp_dir().join(format!("sb4-portal-{}", std::process::id()));
+        let (services, parts) = (dir.join("dbus-1/services"), dir.join("xdg-desktop-portal/portals"));
+        std::fs::create_dir_all(&services).unwrap();
+        std::fs::create_dir_all(&parts).unwrap();
+        let there = || portal_in(std::slice::from_ref(&dir));
+        std::fs::write(services.join("org.freedesktop.portal.Desktop.service"), "").unwrap();
+        std::fs::write(parts.join("hyprland.portal"), "[portal]\nInterfaces=org.freedesktop.impl.portal.Screenshot;\n").unwrap();
+        assert!(!there());
+        std::fs::write(parts.join("gtk.portal"), "[portal]\nInterfaces=org.freedesktop.impl.portal.FileChooser;\n").unwrap();
+        assert!(there());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn the_star_is_a_picture() {

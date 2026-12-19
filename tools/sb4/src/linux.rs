@@ -36,6 +36,8 @@ pub enum Elevate {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Want {
     Vulkan,
+    /// A Vulkan driver for the graphics card (the loader alone draws nothing).
+    Driver,
     Sdl,
 }
 
@@ -43,6 +45,7 @@ impl Want {
     pub fn name(self) -> &'static str {
         match self {
             Want::Vulkan => "the Vulkan loader",
+            Want::Driver => "a Vulkan graphics driver",
             Want::Sdl => "SDL 3",
         }
     }
@@ -58,6 +61,11 @@ pub struct Facts {
     /// Whether a C compiler compiles and links a program (the reason it does not, if not).
     pub compiler: Result<(), String>,
     pub vulkan: bool,
+    /// A Vulkan driver for a graphics card is installed (see [`vulkan_driver`]).
+    pub driver: bool,
+    /// Arch's packages with the Vulkan drivers of the graphics cards there are (see
+    /// [`arch_vulkan_drivers`]).
+    pub arch_drivers: Vec<&'static str>,
     pub sdl: bool,
     pub manager: Option<Manager>,
     pub elevate: Option<Elevate>,
@@ -105,6 +113,10 @@ pub fn packages(manager: Manager, want: Want) -> &'static [&'static str] {
     match (manager, want) {
         (Manager::Apt, Want::Vulkan) => &["libvulkan1", "mesa-vulkan-drivers"],
         (Manager::Apt, Want::Sdl) => &["libsdl3-0"],
+        // (Debian's and Fedora's Mesa has every maker's driver in one package; Arch's are the
+        // cards' own, see `arch_vulkan_drivers`.)
+        (Manager::Apt | Manager::Dnf, Want::Driver) => &["mesa-vulkan-drivers"],
+        (Manager::Pacman, Want::Driver) => &[],
         (Manager::Dnf, Want::Vulkan) => &["vulkan-loader", "mesa-vulkan-drivers"],
         (Manager::Dnf, Want::Sdl) => &["SDL3"],
         (Manager::Pacman, Want::Vulkan) => &["vulkan-icd-loader"],
@@ -120,6 +132,39 @@ pub fn command(manager: Manager, want: Want) -> Vec<String> {
         Manager::Pacman => ("pacman", &["-S", "--needed", "--noconfirm"]),
     };
     std::iter::once(program).chain(flags.iter().copied()).chain(packages(manager, want).iter().copied()).map(String::from).collect()
+}
+
+/// The command that installs a Vulkan driver: Mesa's on Debian and Fedora, the cards' own on Arch
+/// (`arch_drivers`); none where there is nothing to install.
+fn driver_command(manager: Manager, arch_drivers: &[&'static str]) -> Option<Vec<String>> {
+    let mut command = command(manager, Want::Driver);
+    if manager == Manager::Pacman {
+        if arch_drivers.is_empty() {
+            return None;
+        }
+        command.extend(arch_drivers.iter().map(|package| package.to_string()));
+    }
+    Some(command)
+}
+
+/// Arch's packages with the Vulkan drivers of the graphics cards whose makers' PCI numbers are
+/// `makers`: AMD's and Intel's from Mesa, NVIDIA's own where its kernel module runs (`nvidia`, as
+/// its libraries work with nothing else) and Mesa's for NVIDIA's cards otherwise.
+pub fn arch_vulkan_drivers(makers: &[&str], nvidia: bool) -> Vec<&'static str> {
+    let mut packages = Vec::new();
+    for maker in makers {
+        let package = match *maker {
+            "0x1002" => "vulkan-radeon",
+            "0x8086" => "vulkan-intel",
+            "0x10de" if nvidia => "nvidia-utils",
+            "0x10de" => "vulkan-nouveau",
+            _ => continue,
+        };
+        if !packages.contains(&package) {
+            packages.push(package);
+        }
+    }
+    packages
 }
 
 /// The command as one line of a shell, to say to the player or to give `pkexec` once for all.
@@ -150,12 +195,21 @@ pub fn plan(facts: &Facts) -> Plan {
     if !facts.vulkan {
         wanted.push(Want::Vulkan);
     }
+    if !facts.driver {
+        wanted.push(Want::Driver);
+    }
     if !facts.sdl {
         wanted.push(Want::Sdl);
     }
     let may_install = !facts.immutable && facts.manager.is_some() && facts.elevate.is_some();
     let packages: Vec<(Want, Vec<String>)> = match facts.manager.filter(|_| may_install) {
-        Some(manager) => wanted.iter().map(|want| (*want, command(manager, *want))).collect(),
+        Some(manager) => wanted
+            .iter()
+            .filter_map(|want| match want {
+                Want::Driver => driver_command(manager, &facts.arch_drivers).map(|command| (*want, command)),
+                _ => Some((*want, command(manager, *want))),
+            })
+            .collect(),
         None => Vec::new(),
     };
     let sdl = !facts.sdl && facts.supported_processor;
@@ -175,6 +229,13 @@ pub fn plan(facts: &Facts) -> Plan {
             notes.push("The Vulkan loader (libvulkan.so.1) is not installed: it comes from your system's packages, with your password. Without it the build goes on, and the game does not start until it is installed.".to_string());
         }
     }
+    if !facts.driver {
+        if packages.iter().any(|(want, _)| *want == Want::Driver) {
+            notes.push("No Vulkan driver for the graphics card is installed: it comes from your system's packages, with your password. Without it the game does not start.".to_string());
+        } else {
+            notes.push("No Vulkan driver for the graphics card is installed, and setup cannot install one here: the game does not start until you install your card's with your system's packages (README.md, \"Building on Linux\").".to_string());
+        }
+    }
     Plan { toolchain, sdl, packages, elevate: facts.elevate, notes }
 }
 
@@ -184,6 +245,25 @@ fn short(text: &str, most: usize) -> String {
         return text.to_string();
     }
     format!("{}…", text.chars().take(most).collect::<String>().trim_end())
+}
+
+/// Whether a Vulkan driver for a graphics card is installed, by the files such drivers leave for
+/// the loader to find them. (Mesa's lavapipe, which draws on the processor, does not count.)
+#[cfg(target_os = "linux")]
+fn vulkan_driver() -> bool {
+    let mut dirs: Vec<std::path::PathBuf> = ["/etc", "/usr/share", "/usr/local/share", "/usr/local/etc", "/run/opengl-driver/share"].iter().map(std::path::PathBuf::from).collect();
+    dirs.extend(std::env::var_os("XDG_DATA_DIRS").iter().flat_map(std::env::split_paths));
+    dirs.iter().filter_map(|dir| std::fs::read_dir(dir.join("vulkan/icd.d")).ok()).flatten().flatten().any(|file| {
+        let name = file.file_name().to_string_lossy().to_ascii_lowercase();
+        name.ends_with(".json") && !name.starts_with("lvp_")
+    })
+}
+
+/// The PCI numbers of the makers of the graphics cards there are.
+#[cfg(target_os = "linux")]
+fn card_makers() -> Vec<String> {
+    let Ok(cards) = std::fs::read_dir("/sys/class/drm") else { return Vec::new() };
+    cards.flatten().filter_map(|card| std::fs::read_to_string(card.path().join("device/vendor")).ok()).map(|maker| maker.trim().to_string()).collect()
 }
 
 /// Finds the facts on this system.
@@ -217,6 +297,11 @@ pub fn gather() -> Facts {
         immutable: is_immutable(&os_release, std::path::Path::new("/run/ostree-booted").exists()),
         compiler: crate::toolchain::system_cc_works(),
         vulkan: crate::libs::system_has("libvulkan.so.1"),
+        driver: vulkan_driver(),
+        arch_drivers: {
+            let makers = card_makers();
+            arch_vulkan_drivers(&makers.iter().map(String::as_str).collect::<Vec<_>>(), std::path::Path::new("/sys/module/nvidia").is_dir())
+        },
         sdl: crate::libs::system_sdl_version().is_some_and(|version| version >= crate::libs::SDL_OLDEST),
         manager,
         elevate,
@@ -273,11 +358,36 @@ mod tests {
             immutable: is_immutable(os, false),
             compiler: Ok(()),
             vulkan: true,
+            driver: true,
+            arch_drivers: Vec::new(),
             sdl: true,
             manager: None,
             elevate: None,
             supported_processor: true,
         }
+    }
+
+    #[test]
+    fn each_makers_card_gets_its_own_vulkan_driver_on_arch() {
+        assert_eq!(arch_vulkan_drivers(&["0x1002", "0x1002"], false), ["vulkan-radeon"]);
+        assert_eq!(arch_vulkan_drivers(&["0x8086", "0x10de"], true), ["vulkan-intel", "nvidia-utils"]);
+        assert_eq!(arch_vulkan_drivers(&["0x10de"], false), ["vulkan-nouveau"]);
+        assert_eq!(arch_vulkan_drivers(&["0x1af4"], false), [""; 0], "a virtual machine's");
+    }
+
+    #[test]
+    fn a_missing_vulkan_driver_is_installed_for_the_cards_there_are() {
+        // Arch with the loader but no driver for its AMD card: the card's own package.
+        let arch = Facts { driver: false, arch_drivers: vec!["vulkan-radeon"], manager: Some(Manager::Pacman), elevate: Some(Elevate::Sudo), ..facts(ARCH) };
+        let got = plan(&arch);
+        assert_eq!(got.packages, [(Want::Driver, ["pacman", "-S", "--needed", "--noconfirm", "vulkan-radeon"].map(String::from).to_vec())]);
+        // No card it knows: nothing to install, and the player is told.
+        let unknown = Facts { arch_drivers: Vec::new(), ..arch };
+        assert!(plan(&unknown).packages.is_empty());
+        assert!(plan(&unknown).notes.iter().any(|note| note.contains("cannot install one here")));
+        // Ubuntu: Mesa's package has every maker's.
+        let ubuntu = Facts { driver: false, manager: Some(Manager::Apt), elevate: Some(Elevate::Sudo), ..facts(UBUNTU) };
+        assert_eq!(plan(&ubuntu).packages[0].1, ["apt-get", "install", "-y", "mesa-vulkan-drivers"]);
     }
 
     #[test]

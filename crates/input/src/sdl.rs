@@ -538,7 +538,8 @@ impl Reader {
         // Windows) its device watching for XInput and DirectInput runs on a thread of its own.
         // On macOS SDL's watching is done on this thread, by the calls to `poll`. (On Linux SDL
         // was started by the game's window, whose signals it catches: Ctrl+C and the system
-        // asking the game to end close the window, which lets a save finish.)
+        // asking the game to end close the window, which lets a save finish. A headless game has
+        // no window and tells SDL to leave them alone, in its `main`.)
         #[cfg(any(windows, target_os = "macos"))]
         let hints = [
             (c"SDL_JOYSTICK_ALLOW_BACKGROUND_EVENTS", c"1"),

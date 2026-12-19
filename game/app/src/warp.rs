@@ -213,7 +213,10 @@ fn request_step(c: &mut Cpu, state: &mut State) {
     let controller = call(c, fn_80056540, 0, 0);
     match state.step {
         Step::WaitForShip => {
-            let on_ship = call(c, fn_80056a20, 0, 0) != 0 && call(c, fn_804baf60, controller, 0) == 0;
+            // (`SB4_STAGE_ANYWHERE`: from any level Mario is in, such as a new file's first, for where
+            // there is no save that has reached the Starship.)
+            let there = if std::env::var_os("SB4_STAGE_ANYWHERE").is_some() { mario_is_there(c) } else { call(c, fn_80056a20, 0, 0) != 0 };
+            let on_ship = there && call(c, fn_804baf60, controller, 0) == 0;
             state.on_ship = if on_ship { state.on_ship + 1 } else { 0 };
             if state.on_ship >= SHIP_SETTLE_FRAMES && state.frames >= not_before {
                 // The name goes onto the stack under the frame; the game copies it.

@@ -46,7 +46,15 @@ pub fn shaders() -> Vec<Shader> {
         .iter()
         .map(|name| Shader { sources: vec![dir.join(format!("{name}.wgsl"))], defines: &[], spv: dir.join(format!("{name}.spv")) })
         .collect();
-    list.push(Shader { sources: vec![dir.join("uber.wgsl"), dir.join("pathtrace.wgsl")], defines: &["PATHTRACE"], spv: dir.join("pathtrace.spv") });
+    // The uber shader for its generic pipelines, and for materials of four texture stages or fewer,
+    // as most are: see `tev_combine`.
+    for (name, defines) in [("uber_generic", &["LOOPS"] as &[&str]), ("uber_few", &["FEW_STAGES"])] {
+        list.push(Shader { sources: vec![dir.join("uber.wgsl")], defines, spv: dir.join(format!("{name}.spv")) });
+    }
+    // The path tracer, and the pass of it that runs for every pixel without the texture stages.
+    for (name, defines) in [("pathtrace", &["PATHTRACE", "LOOPS"] as &[&str]), ("pathtrace_plain", &["PATHTRACE", "LOOPS", "PLAIN"])] {
+        list.push(Shader { sources: vec![dir.join("uber.wgsl"), dir.join("pathtrace.wgsl")], defines, spv: dir.join(format!("{name}.spv")) });
+    }
     list
 }
 

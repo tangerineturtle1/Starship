@@ -18,6 +18,11 @@ pub fn restart_event_name(launcher: u32) -> String {
     format!("Local\\sb4-restart-{launcher}")
 }
 
+/// Linux: the environment variable that tells the game the number of the descriptor the launcher
+/// gave it, the writing end of a pipe. The game writes a byte there when [`restart_event_name`]'s
+/// event would be raised; the launcher also sees by it, as it closes, that the game has ended.
+pub const LAUNCHER_PIPE: &str = "SB4_LAUNCHER_PIPE";
+
 /// What the game does while its window is not the one in use (or, in a headset, while the
 /// player is in the headset's own menu).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]

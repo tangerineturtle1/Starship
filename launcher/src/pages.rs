@@ -617,11 +617,14 @@ impl State {
             // Reflex is NVIDIA's: offered where one of its cards is there (the game uses it if
             // the card it draws with has it). On a Mac the row is the game's own low latency, which
             // the game uses where its MoltenVK can wait for a present (as recent ones can; the
-            // game's own menu asks the device, and its row says what it needs). An
+            // game's own menu asks the device, and its row says what it needs). On Linux with
+            // another maker's card it is AMD's Anti-Lag, where the driver has it. An
             // upscaler where `sb4 build` fetched its kit; the kits are Windows programs, so a Mac
             // offers none of them.
             kits: settings::Kits {
-                reflex: cfg!(target_os = "macos") || self.gpus.iter().any(|g| g.contains("NVIDIA") || g.contains("GeForce")),
+                reflex: cfg!(not(windows)) || self.gpus.iter().any(|g| g.contains("NVIDIA") || g.contains("GeForce")),
+                own_low_latency: cfg!(target_os = "macos")
+                    || (cfg!(target_os = "linux") && !self.gpus.iter().any(|g| g.contains("NVIDIA") || g.contains("GeForce"))),
                 fsr: kits.is_some_and(|k| sb4_hd::kit_fetched(k, "fsr")),
                 xess: kits.is_some_and(|k| sb4_hd::kit_fetched(k, "xess")),
                 // DLSS runs on NVIDIA's RTX cards only.

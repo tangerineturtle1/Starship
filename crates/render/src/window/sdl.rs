@@ -50,6 +50,7 @@ mod event {
     pub const WINDOW_SHOWN: u32 = 0x202;
     pub const WINDOW_HIDDEN: u32 = 0x203;
     pub const WINDOW_EXPOSED: u32 = 0x204;
+    pub const WINDOW_RESIZED: u32 = 0x206;
     pub const WINDOW_PIXEL_SIZE_CHANGED: u32 = 0x207;
     pub const WINDOW_MINIMIZED: u32 = 0x209;
     pub const WINDOW_MAXIMIZED: u32 = 0x20A;
@@ -59,7 +60,10 @@ mod event {
     pub const WINDOW_FOCUS_LOST: u32 = 0x20F;
     pub const WINDOW_CLOSE_REQUESTED: u32 = 0x210;
     pub const WINDOW_DISPLAY_CHANGED: u32 = 0x213;
+    pub const WINDOW_DISPLAY_SCALE_CHANGED: u32 = 0x214;
     pub const WINDOW_OCCLUDED: u32 = 0x216;
+    pub const WINDOW_ENTER_FULLSCREEN: u32 = 0x217;
+    pub const WINDOW_LEAVE_FULLSCREEN: u32 = 0x218;
     pub const KEY_DOWN: u32 = 0x300;
     pub const KEY_UP: u32 = 0x301;
     pub const MOUSE_MOTION: u32 = 0x400;
@@ -113,6 +117,7 @@ struct Api {
     set_window_title: unsafe extern "C" fn(SdlWindow, *const c_char) -> bool,
     set_window_position: unsafe extern "C" fn(SdlWindow, c_int, c_int) -> bool,
     set_window_size: unsafe extern "C" fn(SdlWindow, c_int, c_int) -> bool,
+    set_window_resizable: unsafe extern "C" fn(SdlWindow, bool) -> bool,
     set_window_fullscreen_mode: unsafe extern "C" fn(SdlWindow, *const DisplayMode) -> bool,
     set_window_fullscreen: unsafe extern "C" fn(SdlWindow, bool) -> bool,
     get_window_flags: unsafe extern "C" fn(SdlWindow) -> u64,
@@ -156,6 +161,7 @@ impl Api {
             set_window_title: function!("SDL_SetWindowTitle"),
             set_window_position: function!("SDL_SetWindowPosition"),
             set_window_size: function!("SDL_SetWindowSize"),
+            set_window_resizable: function!("SDL_SetWindowResizable"),
             set_window_fullscreen_mode: function!("SDL_SetWindowFullscreenMode"),
             set_window_fullscreen: function!("SDL_SetWindowFullscreen"),
             get_window_flags: function!("SDL_GetWindowFlags"),
@@ -202,6 +208,8 @@ thread_local! {
     /// The window shows nothing (minimised, hidden, or covered whole where the desktop says
     /// so): nothing is drawn, as on Windows while it is minimised.
     static UNSEEN: Cell<bool> = const { Cell::new(false) };
+    /// The size the renderer was last told, in pixels (none while the window is minimised).
+    static TOLD: Cell<(u32, u32)> = const { Cell::new((0, 0)) };
     /// The system's cursor is hidden over the window (see [`cursor_hidden`]).
     static CURSOR_HIDDEN: Cell<bool> = const { Cell::new(false) };
 }
@@ -265,9 +273,14 @@ impl Platform {
                 mode.is_none()
             }
             WindowShape::Framed => {
-                if unsafe { (api().get_window_flags)(window) } & MAXIMIZED != 0 {
+                let flags = unsafe { (api().get_window_flags)(window) };
+                if flags & FULLSCREEN != 0 {
+                    unsafe { (api().set_window_fullscreen)(window, false) };
+                }
+                if flags & MAXIMIZED != 0 {
                     unsafe { (api().restore_window)(window) };
                 }
+                unsafe { (api().set_window_resizable)(window, true) };
                 size_framed(window, Some(id), display);
                 false
             }
@@ -347,6 +360,13 @@ pub(super) fn leave_fullscreen() {
             (api.sync_window)(window);
         }
     }
+}
+
+/// Ends the process at once, telling none of its libraries (see `shutdown`): nothing registered
+/// to run at the end runs, the graphics driver's among them.
+pub(super) fn end_now(code: i32) {
+    // SAFETY: the process ends; nothing runs after it.
+    unsafe { libc::_exit(code) }
 }
 
 /// Keeps the screen on while the game is played (its window has the focus): the desktop
@@ -504,8 +524,12 @@ pub fn create(options: Options) -> Result<(Display, FrameSink), String> {
     }
     let framed = mode == WindowMode::Windowed || chosen.is_none();
     let title = CString::new(options.title.as_str()).unwrap_or_default();
-    let flags = VULKAN | HIGH_PIXEL_DENSITY | HIDDEN | if framed { RESIZABLE } else { 0 };
-    let window = unsafe { (api.create_window)(title.as_ptr(), 1280, 720, flags) };
+    // Always keep RESIZABLE enabled on Linux/Wayland so tiling compositors (Hyprland, Sway)
+    // and compositor un-fullscreen shortcuts can resize the surface cleanly instead of clipping
+    // to a fixed initial buffer size.
+    let flags = VULKAN | HIGH_PIXEL_DENSITY | HIDDEN | RESIZABLE;
+    let (init_w, init_h) = ((display.width as c_int).max(320), (display.height as c_int).max(200));
+    let window = unsafe { (api.create_window)(title.as_ptr(), init_w, init_h, flags) };
     if window.is_null() {
         return Err(format!("the window could not be made: {}", sb4_sdl::error()));
     }
@@ -516,14 +540,21 @@ pub fn create(options: Options) -> Result<(Display, FrameSink), String> {
     } else if let Some(id) = chosen {
         cover(window, id, fullscreen.as_ref());
     }
+    let size_before = pixels(window);
+    let density_before = unsafe { (api.get_window_pixel_density)(window) };
     unsafe {
         (api.show_window)(window);
         (api.sync_window)(window);
     }
-    // Shown, the window is on a monitor and has its density (Wayland's monitors say theirs only
-    // then): a framed one is sized again, to the settings' pixels.
+    // Shown, the window is on a monitor and has its density (Wayland monitors report theirs only
+    // once mapped): re-apply the pixel size only if density changed and the compositor did not
+    // already tile or maximize the window to a different size.
     if framed {
-        size_framed(window, chosen, display);
+        let flags_now = unsafe { (api.get_window_flags)(window) };
+        let density_after = unsafe { (api.get_window_pixel_density)(window) };
+        if flags_now & MAXIMIZED == 0 && pixels(window) == size_before && (density_after - density_before).abs() > 0.01 {
+            size_framed(window, chosen, display);
+        }
     }
     let surface = surface_of(window)?;
     let user = unsafe { (api.register_events)(1) };
@@ -543,6 +574,7 @@ pub fn create(options: Options) -> Result<(Display, FrameSink), String> {
     FOCUSED.with(|f| f.set(focused));
     let refresh_rate = refresh_rate(on);
     // (No device: nothing on Linux says what a screen does with HDR.)
+    TOLD.with(|t| t.set(pixels(window)));
     let made = finish_create(&options, Platform { window, surface, user }, framed, fullscreen.is_some(), refresh_rate, "")?;
     Ok((Display { aspect: made.aspect, refresh_rate, vr: made.vr }, made.sink))
 }
@@ -568,34 +600,68 @@ fn handle(event: &Event, user: u32) {
             }
             _ => shutdown(0),
         },
-        event::WINDOW_PIXEL_SIZE_CHANGED => {
-            let (w, h) = (event.i32(20).max(0) as u32, event.i32(24).max(0) as u32);
+        event::WINDOW_RESIZED | event::WINDOW_PIXEL_SIZE_CHANGED | event::WINDOW_DISPLAY_SCALE_CHANGED => {
             if !UNSEEN.with(|u| u.get()) {
-                with_app(|app| app.renderer.resize(w, h));
-            }
-        }
-        // Nothing is drawn while nothing shows (as on Windows, where a minimised window has no
-        // size): a Wayland compositor holds a window's pictures back meanwhile.
-        event::WINDOW_MINIMIZED | event::WINDOW_HIDDEN | event::WINDOW_OCCLUDED => {
-            UNSEEN.with(|u| u.set(true));
-            with_app(|app| app.renderer.resize(0, 0));
-        }
-        event::WINDOW_RESTORED | event::WINDOW_SHOWN | event::WINDOW_EXPOSED | event::WINDOW_MAXIMIZED => {
-            if UNSEEN.with(|u| u.replace(false)) {
                 with_app(|app| {
-                    let (w, h) = app.platform.client_size();
-                    app.renderer.resize(w, h);
+                    let size = app.platform.client_size();
+                    if size != (0, 0) {
+                        tell_size(app, size);
+                    }
                 });
             }
+        }
+        event::WINDOW_ENTER_FULLSCREEN | event::WINDOW_LEAVE_FULLSCREEN => {
+            let entered = kind == event::WINDOW_ENTER_FULLSCREEN;
+            with_app(|app| {
+                if !entered {
+                    app.covers = None;
+                }
+                if !UNSEEN.with(|u| u.get()) {
+                    let size = app.platform.client_size();
+                    if size != (0, 0) {
+                        tell_size(app, size);
+                    }
+                }
+                app.follow_monitor();
+            });
+        }
+        // Nothing is shown while nothing can be seen (a Wayland compositor holds a window's
+        // pictures back meanwhile). Minimised or hidden, the window has no size, as on Windows.
+        event::WINDOW_MINIMIZED | event::WINDOW_HIDDEN => {
+            UNSEEN.with(|u| u.set(true));
+            with_app(|app| {
+                app.renderer.set_unseen(true);
+                tell_size(app, (0, 0));
+            });
+        }
+        // Covered whole, or on a workspace that does not show: it keeps its swapchain, to be
+        // there again at once.
+        event::WINDOW_OCCLUDED => {
+            UNSEEN.with(|u| u.set(true));
+            with_app(|app| app.renderer.set_unseen(true));
+        }
+        event::WINDOW_RESTORED | event::WINDOW_SHOWN | event::WINDOW_EXPOSED | event::WINDOW_MAXIMIZED => {
+            let was_unseen = UNSEEN.with(|u| u.replace(false));
+            with_app(|app| {
+                if was_unseen {
+                    app.renderer.set_unseen(false);
+                }
+                // (Its size may have changed unseen, or during compositor tiling/configure.)
+                let size = app.platform.client_size();
+                if size != (0, 0) {
+                    tell_size(app, size);
+                }
+            });
         }
         event::WINDOW_FOCUS_GAINED | event::WINDOW_FOCUS_LOST => {
             let focused = kind == event::WINDOW_FOCUS_GAINED;
             keep_awake(focused);
             focus(focused);
+            sync_cursor();
         }
         event::WINDOW_MOUSE_LEAVE => {
             mouse_leave();
-            show_cursor(true);
+            sync_cursor();
         }
         // The monitors changed, or the window is on another: they are read again; a window that
         // covers one covers it as it is now (or the primary one, if it has gone); and the
@@ -625,7 +691,7 @@ fn handle(event: &Event, user: u32) {
             // SDL_MouseMotionEvent: x @28, y @32, in the window's units.
             let (size, x, y) = pixel_point(event.f32(28), event.f32(32));
             mouse_move((x, y), size);
-            show_cursor(!cursor_hidden());
+            sync_cursor();
         }
         event::MOUSE_BUTTON_DOWN | event::MOUSE_BUTTON_UP => {
             use sb4_settings::MouseButton;
@@ -663,16 +729,28 @@ fn pixel_point(x: f32, y: f32) -> ((u32, u32), i32, i32) {
     (pixels(window), (x * density).floor() as i32, (y * density).floor() as i32)
 }
 
-/// Shows or hides the system's cursor, where that changes.
-fn show_cursor(shown: bool) {
-    if CURSOR_HIDDEN.with(|h| h.replace(!shown)) == !shown {
+/// Tells the renderer the window's size in pixels.
+fn tell_size(app: &mut App, size: (u32, u32)) {
+    if TOLD.with(|t| t.get()) == size {
+        return;
+    }
+    TOLD.with(|t| t.set(size));
+    app.renderer.resize(size.0, size.1);
+}
+
+/// Hides the system's cursor where the game draws its own over the picture, and shows it again
+/// otherwise (also while the window does not have the focus). SDL is asked only when that
+/// changes.
+fn sync_cursor() {
+    let hidden = cursor_hidden();
+    if CURSOR_HIDDEN.with(|h| h.replace(hidden)) == hidden {
         return;
     }
     unsafe {
-        if shown {
-            (api().show_cursor)();
-        } else {
+        if hidden {
             (api().hide_cursor)();
+        } else {
+            (api().show_cursor)();
         }
     }
 }
@@ -731,6 +809,8 @@ fn run(vr: bool) -> ! {
         sb4_perf::slow_over("window messages handled", pumping, Duration::from_millis(50));
         let ticking = sb4_perf::timing();
         let wait = with_app(App::tick).flatten();
+        // The tick opens and closes the settings menu, which has the system's cursor.
+        sync_cursor();
         sb4_perf::slow_over("window tick", ticking, Duration::from_millis(50));
         // Events left waiting: not waited for.
         if cut {
@@ -771,7 +851,7 @@ fn run_vr(user: u32) -> ! {
         }
         // Quitting and failing release the app, so they come after it is let go.
         match with_app(App::vr_frame) {
-            Some(VrStep::Drew) => {}
+            Some(VrStep::Drew) => sync_cursor(),
             Some(VrStep::Exit) => shutdown(0),
             Some(VrStep::Failed(e)) => fail(e),
             Some(VrStep::Idle) | None => {

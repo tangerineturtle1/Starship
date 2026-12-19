@@ -22,6 +22,12 @@
 //! zooming away as a level is left, what is seen through water): with the later frame's, they
 //! would jump ahead of the surface and slide back with it, flickering.
 //!
+//! A character's draw has a matrix for each of up to ten bones, and each is looked at by itself.
+//! One that moved or turned a little is blended number by number, which moves every point along a
+//! straight line, so bones that meet at a joint still meet there. One that turned by more would
+//! shrink towards the middle of its turn that way, so it is turned about the axis it turned about
+//! ([`Turn`]). One that was put somewhere else is the later frame's, as is its normal matrix.
+//!
 //! A draw without a match (a particle just born), or one that moved too far or turned too much
 //! to have moved continuously, is taken to stand still in the world: it moves with the camera,
 //! or with the others of its group, like everything around it. When the camera cut to another
@@ -65,6 +71,10 @@ const LIGHT_PLACEMENT: std::ops::Range<usize> = 10..16;
 
 /// Turning by more than this between frames (the cosine of about 37°) is not a turn.
 const MIN_TURN_COS: f32 = 0.8;
+
+/// A bone beside others in a draw may turn by up to this between frames (the cosine of 90°), and is
+/// turned part of the way. Turned further, it was put in another pose.
+const MIN_BONE_TURN_COS: f64 = 0.0;
 
 /// The camera turning by more than this between frames (the cosine of 30°) is a cut.
 const MIN_CAMERA_TURN_COS: f64 = 0.866;
@@ -222,6 +232,169 @@ impl Motion {
     }
 }
 
+type Square = [[f64; 3]; 3];
+
+/// The inverse of `m` turned over (its cofactors over its determinant). `None` if `m` is flat or
+/// mirrors.
+fn inverse_transposed(m: &Square) -> Option<Square> {
+    let cofactors: Square = std::array::from_fn(|r| {
+        let (p, q) = (&m[(r + 1) % 3], &m[(r + 2) % 3]);
+        std::array::from_fn(|c| p[(c + 1) % 3] * q[(c + 2) % 3] - p[(c + 2) % 3] * q[(c + 1) % 3])
+    });
+    let det: f64 = (0..3).map(|c| m[0][c] * cofactors[0][c]).sum();
+    let size = m.iter().flatten().map(|v| v * v).sum::<f64>().sqrt();
+    (det > 1e-6 * size * size * size).then(|| cofactors.map(|row| row.map(|v| v / det)))
+}
+
+fn times(a: &Square, b: &Square) -> Square {
+    std::array::from_fn(|r| std::array::from_fn(|c| (0..3).map(|k| a[r][k] * b[k][c]).sum()))
+}
+
+fn turned_over(m: &Square) -> Square {
+    std::array::from_fn(|r| std::array::from_fn(|c| m[c][r]))
+}
+
+/// How a bone's matrix went from one frame's to the next's, as a turn about an axis and a slide
+/// along it, and what little it changed its shape (several bones' matrices averaged are not quite
+/// a rotation). A joint the bone turns about is on that axis, so it stays with the bone it joins.
+struct Turn {
+    axis: [f64; 3],
+    angle: f64,
+    /// A point of the axis, and the slide along it.
+    about: [f64; 3],
+    slide: f64,
+    /// The first matrix, and the second with the turn undone.
+    from: Square,
+    to: Square,
+    from_place: [f64; 3],
+}
+
+impl Turn {
+    /// `None` if there is no turn to tell (next to none, or too far), or a matrix is flat or
+    /// mirrored.
+    fn between(a: &Rows, b: &Rows) -> Option<Turn> {
+        if a.iter().chain(b).flatten().any(|v| !v.is_finite()) {
+            return None;
+        }
+        let square = |m: &Rows| -> Square { m.map(|r| std::array::from_fn(|c| f64::from(r[c]))) };
+        let place = |m: &Rows| m.map(|r| f64::from(r[3]));
+        let (from, last) = (square(a), square(b));
+        // The rotation nearest b × a⁻¹: averaged with its inverse turned over until they are one.
+        let mut turn = times(&last, &turned_over(&inverse_transposed(&from)?));
+        for _ in 0..12 {
+            let other = inverse_transposed(&turn)?;
+            turn = std::array::from_fn(|r| std::array::from_fn(|c| (turn[r][c] + other[r][c]) / 2.0));
+        }
+        let cos = (turn[0][0] + turn[1][1] + turn[2][2] - 1.0) / 2.0;
+        let twice = [turn[2][1] - turn[1][2], turn[0][2] - turn[2][0], turn[1][0] - turn[0][1]];
+        let sin = twice.iter().map(|v| v * v).sum::<f64>().sqrt() / 2.0;
+        // (Also not where the numbers stopped being numbers.)
+        if !(cos >= MIN_BONE_TURN_COS && sin > 1e-3) {
+            return None;
+        }
+        let axis = twice.map(|v| v / (2.0 * sin));
+        let (from_place, to_place) = (place(a), place(b));
+        // What the turn about the origin leaves to move: along the axis, and across it, which a
+        // turn about a point beside the origin makes up.
+        let left: [f64; 3] = std::array::from_fn(|r| to_place[r] - (0..3).map(|c| turn[r][c] * from_place[c]).sum::<f64>());
+        let slide: f64 = (0..3).map(|k| axis[k] * left[k]).sum();
+        let across: [f64; 3] = std::array::from_fn(|k| left[k] - slide * axis[k]);
+        let aside = cross(axis, across);
+        let cot_half = (1.0 + cos) / sin;
+        let about = std::array::from_fn(|k| (across[k] + cot_half * aside[k]) / 2.0);
+        Some(Turn { axis, angle: sin.atan2(cos), about, slide, from, to: times(&turned_over(&turn), &last), from_place })
+    }
+
+    /// The matrix a share `t` of the way.
+    fn at(&self, t: f32) -> Rows {
+        let t = f64::from(t);
+        let (sin, cos) = (self.angle * t).sin_cos();
+        let turned = |v: [f64; 3]| -> [f64; 3] {
+            let (aside, along) = (cross(self.axis, v), (0..3).map(|k| self.axis[k] * v[k]).sum::<f64>());
+            std::array::from_fn(|k| v[k] * cos + aside[k] * sin + self.axis[k] * along * (1.0 - cos))
+        };
+        let mut rows = [[0.0; 4]; 3];
+        for c in 0..3 {
+            let column = turned(std::array::from_fn(|r| self.from[r][c] + (self.to[r][c] - self.from[r][c]) * t));
+            for r in 0..3 {
+                rows[r][c] = column[r] as f32;
+            }
+        }
+        let place = turned(std::array::from_fn(|k| self.from_place[k] - self.about[k]));
+        for r in 0..3 {
+            rows[r][3] = (self.about[r] + place[r] + self.slide * t * self.axis[r]) as f32;
+        }
+        rows
+    }
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    std::array::from_fn(|k| a[(k + 1) % 3] * b[(k + 2) % 3] - a[(k + 2) % 3] * b[(k + 1) % 3])
+}
+
+/// How the position matrices of a block (a bit each) go from one frame to the next where they are
+/// not just blended.
+#[derive(Clone, Copy, Default)]
+struct Bones {
+    /// Turned by much: turned part of the way.
+    turned: u16,
+    /// Put somewhere else: the later frame's.
+    put: u16,
+}
+
+impl Bones {
+    /// `x` and `y`: the block in the two frames. `moved_along`: the movement the draw may go with
+    /// instead of moving by itself.
+    fn between(x: &[u32], y: &[u32], moved_along: Option<&Motion>) -> Bones {
+        let mut bones = Bones::default();
+        for n in 0..POSITION_MATRICES {
+            let words = 12 * n..12 * n + 12;
+            if x[words.clone()] == y[words] {
+                continue;
+            }
+            let (a, b) = (slot_rows(x, n, 4), slot_rows(y, n, 4));
+            if continuous(&a, &b) || moved_along.is_some_and(|m| continuous(&m.apply(&a), &b)) {
+                continue;
+            }
+            if !too_far(translation(&a), translation(&b)) && Turn::between(&a, &b).is_some() {
+                bones.turned |= 1 << n;
+            } else {
+                bones.put |= 1 << n;
+            }
+        }
+        bones
+    }
+
+    /// The matrix rows of those put somewhere else (position and normal matrices number theirs
+    /// alike).
+    fn put_rows(&self) -> u64 {
+        (0..POSITION_MATRICES).filter(|n| self.put >> n & 1 != 0).fold(0, |rows, n| rows | 7 << (3 * n))
+    }
+}
+
+/// Matrix `n` of a block whose rows are `width` words: 4 in the position matrices', 3 in the
+/// normal matrices' (which place nothing).
+fn slot_rows(words: &[u32], n: usize, width: usize) -> Rows {
+    std::array::from_fn(|r| std::array::from_fn(|c| if c < width { f32::from_bits(words[(3 * n + r) * width + c]) } else { 0.0 }))
+}
+
+/// Matrix `n` of a block (see [`slot_rows`]), turned a share `t` of the way from `x` to `y`.
+fn turned_rows(x: &[u32], y: &[u32], n: usize, width: usize, t: f32) -> Rows {
+    let last = slot_rows(y, n, width);
+    Turn::between(&slot_rows(x, n, width), &last).map_or(last, |turn| turn.at(t))
+}
+
+/// Puts the matrices of `turned` (a bit each), turned a share `t` of the way, into `out`.
+fn turn_slots(out: &mut [u32], x: &[u32], y: &[u32], turned: u16, width: usize, t: f32) {
+    for n in (0..POSITION_MATRICES).filter(|n| turned >> n & 1 != 0) {
+        for (r, row) in turned_rows(x, y, n, width, t).iter().enumerate() {
+            for (c, v) in row[..width].iter().enumerate() {
+                out[(3 * n + r) * width + c] = v.to_bits();
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Kind {
     Matrices,
@@ -241,13 +414,15 @@ enum From {
 }
 
 /// One block to blend: where it is in each frame's register words, and for matrices which
-/// rows (see [`kept_rows`]) to take from the later frame as they are.
+/// rows (see [`kept_rows`] and [`Bones`]) to take from the later frame as they are, and which
+/// matrices (a bit each) to turn rather than blend.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 struct Job {
     kind: Kind,
     a: From,
     b: u32,
     keep_rows: u64,
+    turned: u16,
 }
 
 /// For one draw of the later frame, which job blends each of its blocks (none: as it is).
@@ -791,11 +966,12 @@ impl Pairing {
         }
         let mut pairing = Pairing { draws: vec![DrawJobs::default(); b.commands.len()], camera: view.as_ref().map(|v| v.motion), ..Default::default() };
         let mut jobs: HashMap<Job, Option<u32>> = HashMap::default();
+        let mut bones: HashMap<(u32, u32, bool), Bones> = HashMap::default();
         let mut alone: HashMap<(u32, u64), Option<u32>> = HashMap::default();
         for (j, command) in b.commands.iter().enumerate() {
             let Command::Draw(db) = command else { continue };
-            let mut job = |kind, at_a: u32, at_b: u32, keep_rows| {
-                let job = Job { kind, a: From::Before(at_a), b: at_b, keep_rows };
+            let mut job = |kind, at_a: u32, at_b: u32, keep_rows, turned| {
+                let job = Job { kind, a: From::Before(at_a), b: at_b, keep_rows, turned };
                 *jobs.entry(job).or_insert_with(|| {
                     if job.unchanged(a, b) {
                         return None;
@@ -815,11 +991,29 @@ impl Pairing {
                     && (continuous(&ma, &mb) || in_view(a, da, false) && continuous(&goes_with.get(&j).unwrap_or(&motion).apply(&ma), &mb))
                 {
                     let ba = &da.blocks;
+                    let moved_along = in_view(a, da, false).then(|| goes_with.get(&j).unwrap_or(&motion));
+                    // (Draws share their matrices; those that go with another movement are few.)
+                    let find = || match (block(&a.consts, ba.matrices, MATRIX_WORDS), block(&b.consts, bb.matrices, MATRIX_WORDS)) {
+                        (Some(x), Some(y)) => Bones::between(x, y, moved_along),
+                        _ => Bones::default(),
+                    };
+                    let mut moved = if goes_with.contains_key(&j) {
+                        find()
+                    } else {
+                        *bones.entry((ba.matrices, bb.matrices, moved_along.is_some())).or_insert_with(find)
+                    };
+                    // The draw's own matrix was just found to have moved.
+                    let own = position_row(b, db);
+                    for n in [own / 3, own.div_ceil(3)].into_iter().filter(|&n| n < POSITION_MATRICES) {
+                        moved.put &= !(1 << n);
+                        moved.turned &= !(1 << n);
+                    }
+                    let put = moved.put_rows();
                     pairing.draws[j] = DrawJobs {
-                        matrices: job(Kind::Matrices, ba.matrices, bb.matrices, kept_rows(a, da, b, db)),
-                        normals: job(Kind::Normals, ba.normals, bb.normals, 0),
-                        lights: job(Kind::Lights, ba.lights, bb.lights, 0),
-                        xf_regs: job(Kind::XfRegs, ba.xf_regs, bb.xf_regs, 0),
+                        matrices: job(Kind::Matrices, ba.matrices, bb.matrices, kept_rows(a, da, b, db) | put, moved.turned),
+                        normals: job(Kind::Normals, ba.normals, bb.normals, put, moved.turned),
+                        lights: job(Kind::Lights, ba.lights, bb.lights, 0, 0),
+                        xf_regs: job(Kind::XfRegs, ba.xf_regs, bb.xf_regs, 0, 0),
                         alone: false,
                     };
                     continue;
@@ -838,7 +1032,7 @@ impl Pairing {
                 let job = *alone.entry((bb.matrices, keep_rows)).or_insert_with(|| {
                     let at = pairing.undone.len() as u32;
                     undo(&motion.reversed(), block(&b.consts, bb.matrices, MATRIX_WORDS)?, &mut pairing.undone);
-                    pairing.jobs.push(Job { kind: Kind::Matrices, a: From::Undone(at), b: bb.matrices, keep_rows });
+                    pairing.jobs.push(Job { kind: Kind::Matrices, a: From::Undone(at), b: bb.matrices, keep_rows, turned: 0 });
                     Some(pairing.jobs.len() as u32 - 1)
                 });
                 pairing.draws[j].matrices = job;
@@ -1056,7 +1250,7 @@ impl Job {
     fn blends(&self, word: usize, x: &[u32], y: &[u32]) -> bool {
         match self.kind {
             Kind::Matrices => self.keep_rows >> (word / 4) & 1 == 0,
-            Kind::Normals => true,
+            Kind::Normals => self.keep_rows >> (word / 3) & 1 == 0,
             // A light of another colour in the same place is another light.
             Kind::Lights => LIGHT_PLACEMENT.contains(&(word % 16)) && x[word / 16 * 16 + LIGHT_COLOR] == y[word / 16 * 16 + LIGHT_COLOR],
             Kind::XfRegs => PROJECTION.contains(&word),
@@ -1087,12 +1281,15 @@ impl Job {
             return None;
         }
         let Some((x, y)) = self.words(a, b, undone) else { return Some(0) };
-        let blends = match self.kind {
-            Kind::Matrices => self.keep_rows >> (w / 4) & 1 == 0,
-            Kind::Normals => true,
-            Kind::Lights | Kind::XfRegs => self.blends(w, x, y),
-        };
-        Some(if blends { mix(x[w], y[w], t) } else { y[w] })
+        if !self.blends(w, x, y) {
+            return Some(y[w]);
+        }
+        let width = if self.kind == Kind::Normals { 3 } else { 4 };
+        let n = w / (3 * width);
+        if n < POSITION_MATRICES && self.turned >> n & 1 != 0 {
+            return Some(turned_rows(x, y, n, width, t)[w / width % 3][w % width].to_bits());
+        }
+        Some(mix(x[w], y[w], t))
     }
 
     /// Writes the block, blended, into `out`, which is as long as the block: each word once, in
@@ -1103,20 +1300,19 @@ impl Job {
             out.fill(0);
             return;
         };
-        let mix_words = |out: &mut [u32], words: std::ops::Range<usize>| {
-            for ((out, &x), &y) in out[words.clone()].iter_mut().zip(&x[words.clone()]).zip(&y[words]) {
-                *out = mix(x, y, t);
-            }
-        };
         match self.kind {
             // Thousands of matrices are blended for every picture shown: the whole block at once
-            // (see `blend_matrices`). The rows kept are the later frame's.
+            // (see `blend_block`). The rows kept are the later frame's.
             Kind::Matrices => {
                 if let (Ok(out), Ok(x), Ok(y)) = (out.try_into(), x.try_into(), y.try_into()) {
-                    blend_matrices(out, x, y, self.keep_rows, t);
+                    blend_block::<MATRIX_WORDS, 4>(out, x, y, self.keep_rows, self.turned, t);
                 }
             }
-            Kind::Normals => mix_words(out, 0..NORMAL_WORDS),
+            Kind::Normals => {
+                if let (Ok(out), Ok(x), Ok(y)) = (out.try_into(), x.try_into(), y.try_into()) {
+                    blend_block::<NORMAL_WORDS, 3>(out, x, y, self.keep_rows, self.turned, t);
+                }
+            }
             Kind::Lights | Kind::XfRegs => {
                 for w in 0..self.len() {
                     out[w] = if self.blends(w, x, y) { mix(x[w], y[w], t) } else { y[w] };
@@ -1141,18 +1337,22 @@ fn undo(back: &Motion, matrices: &[u32], out: &mut Vec<u32>) {
     }
 }
 
-/// A matrix block blended by `t`, the rows set in `keep` taken from `y` as they are: the whole
-/// block worked out in a buffer of its own, several words at a time (the same arithmetic as
-/// [`mix`], word for word), then written out once, in order.
-fn blend_matrices(out: &mut [u32; MATRIX_WORDS], x: &[u32; MATRIX_WORDS], y: &[u32; MATRIX_WORDS], keep: u64, t: f32) {
-    let mut mixed = [0u32; MATRIX_WORDS];
+/// A block of matrices with rows of `WIDTH` words blended by `t`, the matrices of `turned` (a bit
+/// each) turned instead, the rows set in `keep` taken from `y` as they are: the whole block worked
+/// out in a buffer of its own, several words at a time (the same arithmetic as [`mix`], word for
+/// word), then written out once, in order.
+fn blend_block<const WORDS: usize, const WIDTH: usize>(out: &mut [u32; WORDS], x: &[u32; WORDS], y: &[u32; WORDS], keep: u64, turned: u16, t: f32) {
+    let mut mixed = [0u32; WORDS];
     for ((m, &x), &y) in mixed.iter_mut().zip(x).zip(y) {
         *m = mix(x, y, t);
+    }
+    if turned != 0 {
+        turn_slots(&mut mixed, x, y, turned, WIDTH, t);
     }
     let mut rows = keep;
     while rows != 0 {
         let r = rows.trailing_zeros() as usize;
-        mixed[4 * r..4 * r + 4].copy_from_slice(&y[4 * r..4 * r + 4]);
+        mixed[WIDTH * r..WIDTH * r + WIDTH].copy_from_slice(&y[WIDTH * r..WIDTH * r + WIDTH]);
         rows &= rows - 1;
     }
     *out = mixed;
@@ -1858,7 +2058,7 @@ pub(crate) mod tests {
     }
 
     /// The matrix blocks of the old row-by-row loop (what `Job::fill` did) and of
-    /// [`blend_matrices`] alike, word for word, also where values are not numbers.
+    /// [`blend_block`] alike, word for word, also where values are not numbers.
     #[test]
     fn matrices_are_blended_as_row_by_row_did() {
         let (xs, ys, keeps) = matrix_blocks(64);
@@ -1866,9 +2066,126 @@ pub(crate) mod tests {
             for ((x, y), &keep) in xs.iter().zip(&ys).zip(&keeps) {
                 let (mut old, mut new) = ([0u32; MATRIX_WORDS], [0u32; MATRIX_WORDS]);
                 blend_rows(&mut old, x, y, keep, t);
-                blend_matrices(&mut new, x, y, keep, t);
+                blend_block::<MATRIX_WORDS, 4>(&mut new, x, y, keep, 0, t);
                 assert_eq!(old, new, "keep {keep:#x}, t {t}");
             }
+        }
+    }
+
+    /// A bone turned by `degrees` about z at the joint `at`, its matrix as skinning makes it (it
+    /// places the model's points, not the bone's).
+    fn bone(degrees: f32, at: [f32; 3]) -> Rows {
+        let (sin, cos) = degrees.to_radians().sin_cos();
+        let joint = [10.0, 40.0, 0.0f32];
+        [
+            [cos, -sin, 0.0, at[0] - (cos * joint[0] - sin * joint[1])],
+            [sin, cos, 0.0, at[1] - (sin * joint[0] + cos * joint[1])],
+            [0.0, 0.0, 1.0, at[2]],
+        ]
+    }
+
+    /// A frame of one draw whose matrices are `bones`, its normal matrices their rotations.
+    fn skinned(bones: &[Rows]) -> Frame {
+        let mut f = frame(&[(0x1000, 0.0)]);
+        let Command::Draw(d) = &f.commands[0] else { unreachable!() };
+        let blocks = d.blocks;
+        for (n, m) in bones.iter().enumerate() {
+            for (r, row) in m.iter().enumerate() {
+                for (c, v) in row.iter().enumerate() {
+                    f.consts[blocks.matrices as usize + (3 * n + r) * 4 + c] = v.to_bits();
+                    if c < 3 {
+                        f.consts[blocks.normals as usize + (3 * n + r) * 3 + c] = v.to_bits();
+                    }
+                }
+            }
+        }
+        f
+    }
+
+    /// Bone `n`'s position and normal matrices a share `t` of the way, checked to be the same
+    /// worked out whole and word by word.
+    fn bone_at(a: &Frame, b: &Frame, n: usize, t: f32) -> (Rows, Rows) {
+        let pairing = Pairing::new(a, b, None);
+        assert_eq!((pairing.matched, pairing.jumped), (1, 0));
+        let (mut extra, mut blocks) = (Vec::new(), Vec::new());
+        pairing.blend(a, b, t, &mut extra, &mut blocks);
+        for (at, &word) in extra.iter().enumerate() {
+            assert_eq!(pairing.word(a, b, t, at), Some(word), "word {at}");
+        }
+        let consts: Vec<u32> = b.consts.iter().chain(&extra).copied().collect();
+        let blocks = blocks[0];
+        (slot_rows(&consts[blocks.matrices as usize..], n, 4), slot_rows(&consts[blocks.normals as usize..], n, 3))
+    }
+
+    fn placed(m: &Rows, p: [f32; 3]) -> [f32; 3] {
+        std::array::from_fn(|r| m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3])
+    }
+
+    fn assert_rows(a: &Rows, b: &Rows) {
+        assert!(a.iter().flatten().zip(b.iter().flatten()).all(|(x, y)| (x - y).abs() < 1e-3), "{a:?} is not {b:?}");
+    }
+
+    /// A bone that turns by much beside others turns part of the way about its joint, at its full
+    /// size, whichever of the draw's matrices it has; its normals turn with it.
+    #[test]
+    fn a_bone_that_turns_far_keeps_its_size_and_its_joint() {
+        let still = bone(0.0, [0.0, 0.0, -500.0]);
+        for n in [1, 4, 9] {
+            let mut bones = [still; 10];
+            let a = skinned(&bones);
+            bones[n] = bone(80.0, [0.0, 0.0, -500.0]);
+            let b = skinned(&bones);
+            for t in [0.0, 0.25, 0.5, 1.0] {
+                let (position, normal) = bone_at(&a, &b, n, t);
+                let mut expected = bone(80.0 * t, [0.0, 0.0, -500.0]);
+                assert_rows(&position, &expected);
+                expected.iter_mut().for_each(|r| r[3] = 0.0);
+                assert_rows(&normal, &expected);
+                assert_rows(&bone_at(&a, &b, 0, t).0, &still);
+            }
+        }
+    }
+
+    /// A bone that turns while its joint is carried along arrives where it goes, at its full size.
+    #[test]
+    fn a_turning_bone_is_carried_along() {
+        let (from, to) = (bone(10.0, [0.0, 0.0, -500.0]), bone(70.0, [6.0, 2.0, -490.0]));
+        let turn = Turn::between(&from, &to).unwrap();
+        assert_rows(&turn.at(0.0), &from);
+        assert_rows(&turn.at(1.0), &to);
+        let half = turn.at(0.5);
+        let joint = placed(&half, [10.0, 40.0, 0.0]);
+        assert!(length([joint[0] - 3.0, joint[1] - 1.0, joint[2] + 495.0]) < 1.0, "{joint:?}");
+        let row = length([half[0][0], half[0][1], half[0][2]]);
+        assert!((row - 1.0).abs() < 1e-4, "{row}");
+    }
+
+    /// A bone put in another pose, or far off, is the later frame's at once, with its normals,
+    /// and the others go on being blended.
+    #[test]
+    fn a_bone_put_somewhere_else_does_not_sweep_there() {
+        let at = [0.0, 0.0, -500.0];
+        for put in [bone(180.0, at), bone(120.0, at), bone(0.0, [900.0, 0.0, -500.0]), [[f32::NAN; 4]; 3]] {
+            let a = skinned(&[bone(0.0, at); 3]);
+            let b = skinned(&[bone(0.0, [8.0, 0.0, -500.0]), bone(0.0, [8.0, 0.0, -500.0]), put]);
+            let (position, normal) = bone_at(&a, &b, 2, 0.5);
+            assert_eq!(position.map(|r| r.map(f32::to_bits)), put.map(|r| r.map(f32::to_bits)));
+            assert_eq!(normal.map(|r| r[0].to_bits()), put.map(|r| r[0].to_bits()));
+            assert_rows(&bone_at(&a, &b, 1, 0.5).0, &bone(0.0, [4.0, 0.0, -500.0]));
+        }
+    }
+
+    /// Bones that turn a little are blended number by number, so what two of them share stays
+    /// shared all the way.
+    #[test]
+    fn bones_that_meet_stay_together() {
+        let (a0, b0) = (bone(0.0, [0.0, 0.0, -500.0]), bone(12.0, [5.0, 0.0, -500.0]));
+        let (a1, b1) = (bone(30.0, [0.0, 0.0, -500.0]), bone(5.0, [5.0, 0.0, -500.0]));
+        let (a, b) = (skinned(&[a0, a1]), skinned(&[b0, b1]));
+        for t in [0.25, 0.5, 0.75] {
+            let joint = [10.0, 40.0, 0.0];
+            let (p, q) = (placed(&bone_at(&a, &b, 0, t).0, joint), placed(&bone_at(&a, &b, 1, t).0, joint));
+            assert!((0..3).all(|k| (p[k] - q[k]).abs() < 1e-3), "{p:?} is not {q:?}");
         }
     }
 
@@ -1950,7 +2267,7 @@ pub(crate) mod tests {
         });
         time("whole block", &mut |out| {
             for (i, chunk) in out.chunks_exact_mut(MATRIX_WORDS).enumerate() {
-                blend_matrices(chunk.try_into().unwrap(), &xs[i], &ys[i], keeps[i], t);
+                blend_block::<MATRIX_WORDS, 4>(chunk.try_into().unwrap(), &xs[i], &ys[i], keeps[i], 0, t);
             }
         });
         time("copy", &mut |out| {

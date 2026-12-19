@@ -11,7 +11,10 @@
 //!
 //! The report is put together on a thread of its own, started with the program and waiting:
 //! the failing thread may have no stack left to do it on. That thread only says what happened
-//! and waits for the file to be written.
+//! and waits for the file to be written. On a Unix system a fault arrives as a signal, in the
+//! middle of anything, so its handler takes no lock and no memory (see [`fault`]): a fault
+//! inside the memory allocator, or while another thread holds the error output, ends the
+//! program all the same, with its report if that can still be written.
 //!
 //! The last log lines are read back from where the log goes: the file the launcher (or a
 //! shell) sends the program's messages to, or the console's own screen buffer. Nothing stands
@@ -255,23 +258,29 @@ pub fn install(config: Config, mem: Option<Mem>) {
     if let Some(mem) = mem {
         let _ = reporter.mem.set(mem);
     }
+    #[cfg(unix)]
+    if !fault::prepare() {
+        return;
+    }
     if REPORTER.set(reporter).is_err() {
         return;
     }
     let spawned = std::thread::Builder::new().name(REPORTER_THREAD.into()).spawn(|| {
         let reporter = REPORTER.get().expect("set above");
-        let mut slot = reporter.slot.lock().unwrap_or_else(|e| e.into_inner());
+        #[cfg(unix)]
+        fault::on_the_reporting_thread();
         loop {
-            if let Some(crash) = slot.0.take() {
-                // Written with the lock let go: if writing stalls (the failing thread may hold
-                // a lock the writing needs), the failing thread's wait still ends in time.
-                drop(slot);
-                let written = write_report(reporter, &crash);
-                slot = reporter.slot.lock().unwrap_or_else(|e| e.into_inner());
-                slot.1 = Some(written);
-                reporter.wake.notify_all();
-            }
-            slot = reporter.wake.wait(slot).unwrap_or_else(|e| e.into_inner());
+            // Written with the lock let go: if writing stalls (the failing thread may hold
+            // a lock the writing needs), the failing thread's wait still ends in time.
+            let crash = next_crash(reporter);
+            #[cfg(unix)]
+            fault::say_what_the_guest_did(&crash);
+            let written = write_report(reporter, &crash);
+            #[cfg(unix)]
+            fault::reported(&crash, written.as_deref());
+            let mut slot = reporter.slot.lock().unwrap_or_else(|e| e.into_inner());
+            slot.1 = Some(written);
+            reporter.wake.notify_all();
         }
     });
     if spawned.is_ok() {
@@ -284,6 +293,32 @@ pub fn install(config: Config, mem: Option<Mem>) {
                 print_panic(info);
                 report_panic(info);
             }));
+        }
+    }
+}
+
+/// Waits for a crash to report.
+#[cfg(not(unix))]
+fn next_crash(reporter: &Reporter) -> Crash {
+    let mut slot = reporter.slot.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if let Some(crash) = slot.0.take() {
+            return crash;
+        }
+        slot = reporter.wake.wait(slot).unwrap_or_else(|e| e.into_inner());
+    }
+}
+
+/// Waits for a crash to report: one a signal's handler hands over, or one from [`report`].
+#[cfg(unix)]
+fn next_crash(reporter: &Reporter) -> Crash {
+    loop {
+        fault::wait_for_the_bell();
+        if let Some(crash) = fault::handed_over() {
+            return crash;
+        }
+        if let Some(crash) = reporter.slot.lock().unwrap_or_else(|e| e.into_inner()).0.take() {
+            return crash;
         }
     }
 }
@@ -302,7 +337,8 @@ pub fn report_error(message: &str) {
     announce(report(Kind::Error { message: message.to_string() }));
 }
 
-/// Hands a crash to the reporting thread and waits for its report. Only the first crash of a
+/// Hands a crash to the reporting thread and waits for its report (not from a signal's handler:
+/// that has a way of its own, see [`fault`]). Only the first crash of a
 /// run is reported: what follows it is the same failure going on. Returns the report's file.
 fn report(kind: Kind) -> Option<PathBuf> {
     let reporter = REPORTER.get()?;
@@ -321,7 +357,10 @@ fn report(kind: Kind) -> Option<PathBuf> {
     crate::sched::with_current_cpu(|c| cpu = Some(c as *const Cpu));
     let mut slot = reporter.slot.lock().unwrap_or_else(|e| e.into_inner());
     slot.0 = Some(Crash { kind, thread, cpu });
+    #[cfg(not(unix))]
     reporter.wake.notify_all();
+    #[cfg(unix)]
+    fault::ring_the_bell();
     let (slot, _) = reporter.wake.wait_timeout_while(slot, WAIT, |slot| slot.1.is_none()).unwrap_or_else(|e| e.into_inner());
     slot.1.clone().flatten()
 }
@@ -785,10 +824,195 @@ mod fault {
 /// Faults the host does not handle, on a Unix system: a handler for the signals that end the
 /// program, which hands the fault over to be reported, then puts the system's own action back
 /// and raises the signal again, so that the system sees the program end as it would have.
+///
+/// The signal may come anywhere, inside the memory allocator or with any lock held, so the
+/// handler calls only what POSIX lets it (`write`, `poll`, `clock_gettime`, `sigaction`,
+/// `raise` and the like), and what it hands over has its place made beforehand. Two pipes stand
+/// in for a lock and its waiting: a byte in the first wakes the reporting thread, one in the
+/// second, which is never read, says to everyone waiting that the report is done.
 #[cfg(unix)]
 mod fault {
-    use super::{Kind, announce, report};
+    use super::{Crash, Kind, REPORTED, WAIT};
     use core::ffi::c_void;
+    use sb4_runtime::Cpu;
+    use std::cell::UnsafeCell;
+    use std::path::Path;
+    use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+
+    /// What the handler hands over: plain data, of a fixed size.
+    #[derive(Clone, Copy)]
+    struct Fault {
+        signal: i32,
+        at: usize,
+        access: Option<(Option<bool>, usize)>,
+        overflow: bool,
+        /// The failing thread's name, with a zero after it.
+        thread: [u8; 64],
+        cpu: *const Cpu,
+    }
+
+    /// The place for the one fault that is reported: written by the thread that set
+    /// [`REPORTED`], before [`HANDED`] says so; read by the reporting thread after.
+    struct Place(UnsafeCell<Fault>);
+    // SAFETY: the two never use it at the same time, as above.
+    unsafe impl Sync for Place {}
+    static PLACE: Place =
+        Place(UnsafeCell::new(Fault { signal: 0, at: 0, access: None, overflow: false, thread: [0; 64], cpu: std::ptr::null() }));
+    static HANDED: AtomicBool = AtomicBool::new(false);
+
+    /// A pipe's reading and writing end.
+    type Pipe = [AtomicI32; 2];
+    static BELL: Pipe = [AtomicI32::new(-1), AtomicI32::new(-1)];
+    static DONE: Pipe = [AtomicI32::new(-1), AtomicI32::new(-1)];
+    /// The reporting thread, which must not wait for itself.
+    static REPORTING: AtomicUsize = AtomicUsize::new(0);
+
+    /// Makes the pipes; false if the system gives none.
+    pub fn prepare() -> bool {
+        [&BELL, &DONE].into_iter().all(|pipe| {
+            let mut ends = [-1; 2];
+            // SAFETY: the array has room for the two descriptors, which are the program's own.
+            let made = unsafe { libc::pipe(ends.as_mut_ptr()) } == 0;
+            for (end, kept) in ends.into_iter().zip(pipe).filter(|_| made) {
+                // (Not for the programs this one starts.)
+                unsafe { libc::fcntl(end, libc::F_SETFD, libc::FD_CLOEXEC) };
+                kept.store(end, Ordering::Release);
+            }
+            made
+        })
+    }
+
+    pub fn on_the_reporting_thread() {
+        // SAFETY: it has no preconditions.
+        REPORTING.store(unsafe { libc::pthread_self() } as usize, Ordering::Release);
+    }
+
+    /// Writes `text` to the descriptor `to`, with none of the locks of the standard library's
+    /// streams.
+    fn write(to: i32, mut text: &[u8]) {
+        while !text.is_empty() {
+            // SAFETY: the bytes are the slice's.
+            let wrote = unsafe { libc::write(to, text.as_ptr().cast(), text.len()) };
+            match wrote {
+                1.. => text = &text[wrote as usize..],
+                // SAFETY: the calling thread's own `errno`.
+                _ if wrote < 0 && interrupted() => {}
+                _ => return,
+            }
+        }
+    }
+
+    fn interrupted() -> bool {
+        // (Only reads `errno`.)
+        std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR)
+    }
+
+    /// Wakes the reporting thread.
+    pub fn ring_the_bell() {
+        write(BELL[1].load(Ordering::Acquire), &[1]);
+    }
+
+    /// The reporting thread waits here.
+    pub fn wait_for_the_bell() {
+        let mut byte = 0u8;
+        // SAFETY: one byte is read into the one there.
+        while unsafe { libc::read(BELL[0].load(Ordering::Acquire), (&raw mut byte).cast(), 1) } < 0 && interrupted() {}
+    }
+
+    /// The fault a handler has handed over, if one has.
+    pub fn handed_over() -> Option<Crash> {
+        if !HANDED.swap(false, Ordering::AcqRel) {
+            return None;
+        }
+        // SAFETY: it was written before `HANDED` was set, and is not again.
+        let Fault { signal, at, access, overflow, thread, cpu } = unsafe { *PLACE.0.get() };
+        let kind = if signal == libc::SIGABRT { Kind::Abort } else { Kind::Signal { signal, at, access, overflow } };
+        let name = thread.split(|b| *b == 0).next().filter(|name| !name.is_empty()).unwrap_or(b"unnamed");
+        Some(Crash { kind, thread: String::from_utf8_lossy(name).into_owned(), cpu: (!cpu.is_null()).then_some(cpu) })
+    }
+
+    /// Says in the log, before its last lines are read for the report, that the fault was the
+    /// guest's, if it was.
+    pub fn say_what_the_guest_did(crash: &Crash) {
+        if let Kind::Signal { access: Some((write_, address)), .. } = crash.kind {
+            // SAFETY: the failing thread, whose state this is, waits until the report is written.
+            let cpu = crash.cpu.map(|cpu| unsafe { &*cpu });
+            if let Some(text) = crate::diag::guest_fault(address, write_, cpu) {
+                write(libc::STDERR_FILENO, text.as_bytes());
+            }
+        }
+    }
+
+    /// The report is written (to `file`), or could not be: lets the handlers that wait go on. The
+    /// handler says nothing itself, so a fault's report is announced here.
+    pub fn reported(crash: &Crash, file: Option<&Path>) {
+        if let (Kind::Signal { .. } | Kind::Abort, Some(file)) = (&crash.kind, file) {
+            write(libc::STDERR_FILENO, format!("[crash] a report of this was written to {}\n", file.display()).as_bytes());
+        }
+        write(DONE[1].load(Ordering::Acquire), &[1]);
+    }
+
+    /// Waits for the report to be done, for [`WAIT`] at most.
+    fn wait_for_the_report() {
+        // SAFETY: it has no preconditions.
+        if unsafe { libc::pthread_self() } as usize == REPORTING.load(Ordering::Acquire) {
+            return;
+        }
+        let now = || {
+            let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+            // SAFETY: the call fills in the structure.
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut t) };
+            t.tv_sec as i64 * 1000 + t.tv_nsec as i64 / 1_000_000
+        };
+        let until = now() + WAIT.as_millis() as i64;
+        loop {
+            let left = until - now();
+            let mut done = libc::pollfd { fd: DONE[0].load(Ordering::Acquire), events: libc::POLLIN, revents: 0 };
+            // SAFETY: one structure is given, as said.
+            if left <= 0 || unsafe { libc::poll(&mut done, 1, left as i32) } >= 0 || !interrupted() {
+                return;
+            }
+        }
+    }
+
+    /// The calling thread's name as the system has it (Linux keeps 15 letters of it), asked for
+    /// without Rust's own record of the thread, which may have to be made.
+    fn thread_name() -> [u8; 64] {
+        let mut name = [0u8; 64];
+        // SAFETY: each call writes no more than the buffer holds, with a zero at the end.
+        unsafe {
+            #[cfg(target_os = "linux")]
+            let main = libc::syscall(libc::SYS_gettid) == libc::c_long::from(libc::getpid());
+            #[cfg(target_os = "macos")]
+            let main = libc::pthread_main_np() != 0;
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let main = false;
+            if main {
+                name[..4].copy_from_slice(b"main");
+                return name;
+            }
+            #[cfg(target_os = "linux")]
+            libc::prctl(libc::PR_GET_NAME, name.as_mut_ptr());
+            #[cfg(target_os = "macos")]
+            libc::pthread_getname_np(libc::pthread_self(), name.as_mut_ptr().cast(), name.len());
+        }
+        name
+    }
+
+    /// Hands a fault to the reporting thread and waits for its report. Only the first failure of
+    /// a run is reported (see [`super::report`]); the report of that one is given its time.
+    fn hand_over(signal: i32, at: usize, access: Option<(Option<bool>, usize)>, overflow: bool) {
+        if !REPORTED.swap(true, Ordering::AcqRel) {
+            let mut cpu = std::ptr::null();
+            crate::sched::with_current_cpu(|c| cpu = c as *const Cpu);
+            // SAFETY: this thread alone has set `REPORTED`, and the reporting thread does not look
+            // before `HANDED` is set.
+            unsafe { *PLACE.0.get() = Fault { signal, at, access, overflow, thread: thread_name(), cpu } };
+            HANDED.store(true, Ordering::Release);
+            ring_the_bell();
+        }
+        wait_for_the_report();
+    }
 
     /// The signals a fault or an `abort()` raises.
     const SIGNALS: [i32; 5] = [libc::SIGSEGV, libc::SIGBUS, libc::SIGILL, libc::SIGFPE, libc::SIGABRT];
@@ -890,16 +1114,13 @@ mod fault {
     /// Kept small: after a stack overflow there is little stack to run on.
     extern "C" fn handler(signal: i32, info: *mut libc::siginfo_t, context: *mut c_void) {
         if signal == libc::SIGABRT {
-            announce(report(Kind::Abort));
+            hand_over(signal, 0, None, false);
         } else if !sent(info) {
             // SAFETY: the system hands the handler a valid record and context for the signal.
             let ((at, sp, write), address) = unsafe { (registers(context), fault_address(info)) };
             let access = matches!(signal, libc::SIGSEGV | libc::SIGBUS).then_some((write, address));
-            if let Some((write, address)) = access {
-                crate::diag::guest_fault(address, write);
-            }
             let overflow = access.is_some() && sp != 0 && address.abs_diff(sp) < NEAR_STACK;
-            announce(report(Kind::Signal { signal, at, access, overflow }));
+            hand_over(signal, at, access, overflow);
         }
         // SAFETY: the system's own action is put back, the signal let through the mask, and
         // raised again: the program ends by it.
@@ -1191,6 +1412,23 @@ mod tests {
         if how == "abort" {
             std::process::abort();
         }
+        if how == "locked" {
+            // Another thread has the error output to itself and does not give it back.
+            let (has_it, wait) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _output = std::io::stderr().lock();
+                has_it.send(()).unwrap();
+                std::thread::sleep(Duration::from_secs(60));
+            });
+            wait.recv().unwrap();
+            std::thread::Builder::new()
+                .name("holds-nothing".into())
+                // SAFETY: none: this is the fault asked for.
+                .spawn(|| unsafe { std::ptr::null_mut::<u32>().write_volatile(1) })
+                .unwrap()
+                .join()
+                .unwrap();
+        }
         // A byte in the gap between MEM1 and MEM2, which is reserved and not backed.
         let gap = mem.bytes(0x8000_0000, 1).unwrap().as_ptr() as usize + 0x0200_0000;
         // SAFETY: none: this is the fault asked for.
@@ -1212,11 +1450,18 @@ mod tests {
         assert!(text.contains("guest physical address 0x02000000, outside the console's memory"), "{text}");
         assert!(text.contains("reading"), "{text}");
         // The log the child's messages went to is read back, on the systems that can.
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         assert!(text.contains("  [crash] guest read of physical 0x02000000"), "{text}");
         let (status, text) = fail_in_a_child("abort");
         assert_eq!(status.signal(), Some(libc::SIGABRT), "{status:?}");
         assert!(text.contains("abort() was called"), "{text}");
+        assert!(text.contains("on the thread \"crash::tests::a"), "named as the system has it: {text}");
+        // A fault while the error output is another thread's neither waits for it nor is lost.
+        let began = std::time::Instant::now();
+        let (status, text) = fail_in_a_child("locked");
+        assert!(began.elapsed() < WAIT, "the report was waited for in vain");
+        assert_eq!(status.signal(), Some(libc::SIGSEGV), "{status:?}");
+        assert!(text.contains("writing host address 0x0") && text.contains("on the thread \"holds-nothing\""), "{text}");
     }
 
     #[test]

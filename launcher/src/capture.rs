@@ -246,6 +246,8 @@ mod keys {
             E::PageUp => Key::PageUp,
             E::PageDown => Key::PageDown,
             E::Minus => Key::Minus,
+            // (Only the numeric pad's key is named so by its place: the other is `Equals`.)
+            E::Plus => Key::NumpadAdd,
             E::Equals => Key::Equal,
             E::OpenBracket => Key::BracketLeft,
             E::CloseBracket => Key::BracketRight,
@@ -266,7 +268,6 @@ mod keys {
     /// Nothing is held as the window loses the keyboard or has it back (what was let go of in
     /// between was not told), and a key pressed with Command is not held at all: the system
     /// tells of no letting go of it.
-    #[cfg(target_os = "macos")]
     pub(super) fn track(held: &mut Vec<egui::Key>, events: &[egui::Event]) {
         for event in events {
             match event {
@@ -284,12 +285,12 @@ mod keys {
     }
 
     /// Keys and mouse buttons held right now, as far as the windowing layer reports them.
-    /// Left and right modifier keys cannot be told apart here, so the left one is reported.
+    /// Left and right modifier keys cannot be told apart here, so the left one is reported; nor
+    /// can the numeric pad's digits from the row's, and Caps Lock is not reported at all.
     pub fn held(ctx: &egui::Context) -> Vec<InputBind> {
-        // On macOS the keys are taken by their place, from the key events (egui's own list is
-        // by what they type). A key pressed with Command is never let go of as far as the
+        // The keys are taken by their place, from the key events (egui's own list is by what
+        // they type). On macOS a key pressed with Command is never let go of as far as the
         // system tells, and Command is not a key the game binds, so none count while it is down.
-        #[cfg(target_os = "macos")]
         let places: Vec<egui::Key> = {
             let id = egui::Id::new("held_keys_by_place");
             let mut held: Vec<egui::Key> = ctx.data(|d| d.get_temp(id)).unwrap_or_default();
@@ -298,11 +299,7 @@ mod keys {
             if ctx.input(|i| i.modifiers.mac_cmd) { Vec::new() } else { held }
         };
         ctx.input(|i| {
-            #[cfg(target_os = "macos")]
-            let down = &places;
-            #[cfg(not(target_os = "macos"))]
-            let down = &i.keys_down;
-            let mut out: Vec<InputBind> = down
+            let mut out: Vec<InputBind> = places
                 .iter()
                 .filter_map(|k| map_key(*k))
                 .map(InputBind::Key)
@@ -685,9 +682,9 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     #[test]
-    fn keys_are_told_by_their_place_on_the_mac() {
+    fn keys_are_told_by_their_place_from_their_events() {
         use eframe::egui::{Event, Key as E, Modifiers};
         let key = |key, physical_key, pressed| Event::Key { key, physical_key, pressed, repeat: false, modifiers: Modifiers::NONE };
         let mut held = Vec::new();

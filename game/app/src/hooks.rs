@@ -11,6 +11,7 @@ unsafe extern "Rust" {
     safe fn orig_fn_805b5af0(c: &mut Cpu);
     safe fn orig_fn_805b5cf0(c: &mut Cpu);
     safe fn orig_fn_80596440(c: &mut Cpu);
+    safe fn orig_fn_803e26e0(c: &mut Cpu);
 }
 
 /// The music and effects volumes of the settings, which [`hle_sound_mix`] puts in effect.
@@ -108,6 +109,26 @@ pub fn hle_os_panic(c: &mut Cpu) {
     let line = c.r[4];
     let text = report::format(c.mem, c.r[5], &mut GuestArgs::new(c, 6));
     panic!("the game reported a fatal error at {file}:{line}: {text}");
+}
+
+/// Offset of the look-at shoulder lift parameter (`8.0` by default) in `MarioConst`/`LuigiConst`.
+const LOOK_AT_SHOULDER_SHIFT: u32 = 0x7d0;
+
+/// `MarioConst::init` (`0x803e26e0`): loads `MarioConst.bin`, `LuigiConst.bin`, and
+/// `YoshiConst.bin` into `[this + 0..8]`. Zeroing `+0x7d0` on the Mario and Luigi tables keeps
+/// `0x803de380` from shifting `ShoulderL`/`ShoulderR` upward toward the head when looking aside.
+#[unsafe(no_mangle)]
+pub fn hle_mario_const_init(c: &mut Cpu) {
+    orig_fn_803e26e0(c);
+    let manager = c.r[3];
+    if manager != 0 {
+        for slot in [0u32, 4] {
+            let table = c.mem.r32(manager.wrapping_add(slot));
+            if table != 0 {
+                c.mem.wf32(table.wrapping_add(LOOK_AT_SHOULDER_SHIFT), 0.0);
+            }
+        }
+    }
 }
 
 #[cfg(test)]

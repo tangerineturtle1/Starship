@@ -165,6 +165,20 @@ struct Openness {
 @group(0) @binding(22) var<storage, read_write> openness: Openness;
 
 // The texture units of the draw being shaded: their textures and samplers.
+// The pixels `cs_direct` left to `cs_direct_stages` (`across | down << 16`), and the dispatch that
+// takes them, 64 a group.
+struct Left {
+    groups: atomic<u32>,
+    groups_y: u32,
+    groups_z: u32,
+    count: atomic<u32>,
+    pixels: array<u32>,
+}
+@group(0) @binding(23) var<storage, read_write> left: Left;
+
+// Without the texture stages (PLAIN): set where they were asked for, whose result stands for nothing.
+var<private> stages_wanted: bool = false;
+
 var<private> unit_tex: array<u32, 8>;
 var<private> unit_smp: array<u32, 8>;
 
@@ -481,6 +495,10 @@ fn corner_weights(bary: vec2<f32>) -> vec3<f32> {
 // wanted: a path's surfaces past its first are met for their light alone, and a ray's candidates
 // for their alpha test.)
 fn stages_color(prim: u32, w: vec3<f32>, dir: vec3<f32>, width: f32) -> vec4<f32> {
+//#if PLAIN
+    stages_wanted = true;
+    return vec4<f32>(1.0);
+//#else
     // The triangle's corners (in the scene's order, which its area does not mind), and their
     // vertex work, which `cs_scene` did (in the draw's order, as `w` weighs them).
     var pos: array<vec3<f32>, 3>;
@@ -525,6 +543,7 @@ fn stages_color(prim: u32, w: vec3<f32>, dir: vec3<f32>, width: f32) -> vec4<f32
     }
     let c = tev_combine(col0, col1);
     return vec4<f32>(c) / 255.0;
+//#endif
 }
 
 // The surface of triangle `prim` of draw `r` at barycentric place `bary`, hit by a ray going
@@ -873,6 +892,9 @@ fn shoot_between(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: f32, flag
                 return h;
             }
             let color = candidate_color(h, dir, width);
+            if (stages_wanted) {
+                return h;
+            }
             if (alpha_passes(color.a) && ((rec.flags & 16u) == 0u || color.a >= see_through_alpha)) {
                 return h;
             }
@@ -1069,6 +1091,9 @@ fn light_between(origin: vec3<f32>, dir: vec3<f32>, t_min: f32, t_max: f32, mask
         for (var i = 0u; i < g.count; i++) {
             let h = g.held[i];
             let color = candidate_color(h, dir, 1.0);
+            if (stages_wanted) {
+                return vec3<f32>(0.0);
+            }
             if (alpha_passes(color.a) && (rec.flags & 256u) == 0u) {
                 let thin = (rec.flags & 16u) != 0u;
                 if (thin) {
@@ -1390,9 +1415,14 @@ fn see_through_light(dir: vec3<f32>, t_max: f32) -> vec4<f32> {
     let h = shoot(vec3<f32>(0.0), dir, t_max, RAY_FLAG_NONE, MASK_SEE_THROUGH, 0.0);
     // And the nearest surface before it that shows a copy of the screen (water, ice: drawn as it
     // is, for what it reflects alone).
-    copies_only = true;
-    let c = shoot(vec3<f32>(0.0), dir, select(t_max, h.t, h.found), RAY_FLAG_NONE, MASK_SEE_THROUGH, 0.0);
-    copies_only = false;
+    // (Not looked for where there is none in the scene: bit 25 of the flags.)
+    var c: Hit;
+    c.found = false;
+    if ((trace.flags & 0x2000000u) != 0u) {
+        copies_only = true;
+        c = shoot(vec3<f32>(0.0), dir, select(t_max, h.t, h.found), RAY_FLAG_NONE, MASK_SEE_THROUGH, 0.0);
+        copies_only = false;
+    }
     see_through_alpha = 0.5;
     if (c.found) {
         reflection(c, dir, ICE_HEAD_ON);
@@ -1504,11 +1534,40 @@ fn camera_ray(p: vec2<u32>) -> vec3<f32> {
 // the soft edges of shadows is free of noise, so the denoiser need not gather it over the frames
 // before, and a shadow is where the thing that casts it is, now. (Gathered with the light from
 // around, over 32 frames, shadows came in late and trailed behind what moved.)
+//
+// Made twice. `cs_direct`, for every pixel, is compiled without the texture stages (PLAIN: see
+// tools/shaders), and leaves the pixels whose rays meet what an alpha test cuts out, or what is
+// seen through, to `cs_direct_stages`, which starts each of them over. The stages take many
+// registers, all held by every pixel whether it runs them or not, and the fewer pixels the card
+// has in flight at once, the longer each waits for its rays: on an integrated GPU the pass took
+// about two fifths less time without them in it.
+//#if PLAIN
 @compute @workgroup_size(8, 8)
 fn cs_direct(@builtin(global_invocation_id) id: vec3<u32>) {
     if (id.x >= trace.width || id.y >= trace.height) {
         return;
     }
+    direct_at(id);
+    if (stages_wanted) {
+        let n = atomicAdd(&left.count, 1u);
+        left.pixels[n] = id.x | (id.y << 16u);
+        if (n % 64u == 0u) {
+            atomicAdd(&left.groups, 1u);
+        }
+    }
+}
+//#else
+@compute @workgroup_size(64)
+fn cs_direct_stages(@builtin(global_invocation_id) id: vec3<u32>) {
+    if (id.x >= atomicLoad(&left.count)) {
+        return;
+    }
+    let p = left.pixels[id.x];
+    direct_at(vec3<u32>(p & 0xFFFFu, p >> 16u, 0u));
+}
+//#endif
+
+fn direct_at(id: vec3<u32>) {
     let dir = camera_ray(id.xy);
     let debug = trace.flags & 15u;
     // (What to leave out, to time it: the layer seen through, the glows, what is seen through
@@ -1518,14 +1577,10 @@ fn cs_direct(@builtin(global_invocation_id) id: vec3<u32>) {
     light_point = even_pair(id.xy, 1u);
 
     let hit = shoot(vec3<f32>(0.0), dir, 1e30, select(RAY_FLAG_CULL_BACK_FACING, RAY_FLAG_NONE, debug == 2u) | select(0u, 1u, (skip & 8192u) != 0u), MASK_SOLID | MASK_CUT | MASK_CUT_OFF, 0.0);
-    let guides = (trace.flags & 32u) != 0u;
-    // (In front of the sky too.)
-    var layer = vec4<f32>(0.0);
-    if ((skip & 1u) == 0u && (trace.flags & 64u) != 0u) {
-        layer = see_through_light(dir, select(1e30, hit.t, hit.found));
+    if (stages_wanted) {
+        return;
     }
-    textureStore(out_see_through, id.xy, layer);
-    textureStore(out_see_through, vec2<u32>(id.x + trace.width, id.y), see_through_shine);
+    let guides = (trace.flags & 32u) != 0u;
     let at = id.y * trace.width + id.x;
     if (!hit.found) {
         met[at].record = NO_RECORD;
@@ -1573,6 +1628,9 @@ fn cs_direct(@builtin(global_invocation_id) id: vec3<u32>) {
     main_light = vec3<f32>(0.0);
     let here = shares(s, -dir, hit.record);
     leaving = vec3<f32>(0.0);
+    if (stages_wanted) {
+        return;
+    }
     let around = vec3<u32>(round(clamp(here.around, vec3<f32>(0.0), vec3<f32>(1.0)) * 1023.0));
     met[at] = Met(hit.record, hit.prim, pack2x16unorm(hit.bary), around.x | (around.y << 10u) | (around.z << 20u));
 
@@ -1633,6 +1691,40 @@ fn cs_direct(@builtin(global_invocation_id) id: vec3<u32>) {
         default: {}
     }
     textureStore(out_direct, id.xy, vec4<f32>(direct, 1.0));
+}
+
+// The light of the nearest surface seen through (smoke, spray, water: see `see_through_light`),
+// for one pixel of each `SEE_THROUGH_RATE` by as many: it has no detail of its own, and took close
+// to half the time `cs_direct` took for every pixel on an integrated GPU. In a
+// pipeline of its own, too, `cs_direct` is a smaller one.
+@compute @workgroup_size(8, 8)
+fn cs_see_through(@builtin(global_invocation_id) id: vec3<u32>) {
+    let p = id.xy * SEE_THROUGH_RATE;
+    if (p.x >= trace.width || p.y >= trace.height) {
+        return;
+    }
+    see_through_shine = vec4<f32>(0.0);
+    var layer = vec4<f32>(0.0);
+    let skip = trace.flags >> 8u;
+    if ((skip & 1u) == 0u && (trace.flags & 64u) != 0u) {
+        shadow_mask = select(MASK_SCENE, MASK_SOLIDS, (skip & 4u) != 0u);
+        light_point = even_pair(p, 1u);
+        // Up to the solid surface `cs_direct` found there (in front of the sky too).
+        let hit = met[p.y * trace.width + p.x];
+        var to = 1e30;
+        if (hit.record != NO_RECORD) {
+            let bary = unpack2x16unorm(hit.bary);
+            let c = (records[hit.record].first_corner + hit.prim * 3u) * 3u;
+            let w = vec3<f32>(1.0 - bary.x - bary.y, bary.x, bary.y);
+            to = length(vec3<f32>(corners[c], corners[c + 1u], corners[c + 2u]) * w.x
+                + vec3<f32>(corners[c + 3u], corners[c + 4u], corners[c + 5u]) * w.y
+                + vec3<f32>(corners[c + 6u], corners[c + 7u], corners[c + 8u]) * w.z);
+        }
+        layer = see_through_light(camera_ray(p), to);
+    }
+    textureStore(out_see_through, id.xy, layer);
+    let across = (trace.width + SEE_THROUGH_RATE - 1u) / SEE_THROUGH_RATE;
+    textureStore(out_see_through, vec2<u32>(id.x + across, id.y), see_through_shine);
 }
 
 // The light from around, the game's glows and what shiny surfaces reflect, for one pixel of each

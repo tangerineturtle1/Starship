@@ -39,6 +39,8 @@ objc2-quartz-core = { version = "0.2", features = ["CALayer", "CAMetalLayer", "C
 [target.'cfg(not(any(windows, target_os = "macos")))'.dependencies]
 # The Linux window, keyboard and mouse.
 sb4-sdl = { path = "../sdl" }
+# The compiling threads' priority, and the program's end.
+libc = "0.2"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = [

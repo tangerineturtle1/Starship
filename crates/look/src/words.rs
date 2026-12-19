@@ -339,6 +339,11 @@ pub const WORDS: &[(&str, &str, &str)] = &[
     ("Low latency (Reflex)", "Faible latence (Reflex)", "Baja latencia (Reflex)"),
     ("Low latency", "Faible latence", "Baja latencia"),
     (
+        "AMD Anti-Lag: the driver starts each frame just in time for the graphics card, so what you do shows sooner.",
+        "AMD Anti-Lag : le pilote commence chaque image juste à temps pour la carte graphique, ce que vous faites s'affiche plus tôt.",
+        "AMD Anti-Lag: el controlador empieza cada fotograma justo a tiempo para la tarjeta gráfica, así lo que haces se ve antes.",
+    ),
+    (
         "Keeps the fewest frames queued and starts each just in time for the screen, so what you do shows sooner. With VSync off, one frame at most is kept ahead. It needs a MoltenVK that can wait for a present, as recent ones can.",
         "Garde le moins d'images possible en attente et commence chacune juste à temps pour l'écran : ce que vous faites s'affiche plus tôt. Sans synchro verticale, une image au plus d'avance. Il faut un MoltenVK capable d'attendre une présentation, comme les versions récentes.",
         "Mantiene en cola el menor número de fotogramas y empieza cada uno justo a tiempo para la pantalla: lo que haces se ve antes. Sin sincronización vertical, se adelanta un fotograma como mucho. Necesita un MoltenVK que pueda esperar a una presentación, como los recientes.",

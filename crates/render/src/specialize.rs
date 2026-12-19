@@ -41,6 +41,14 @@ pub const WORDS: usize = 84;
 /// The words, in the order of their constants.
 pub type Words = [u32; WORDS];
 
+/// The most texture stages the uber shader's build for few has (`FEW_STAGES` in uber.wgsl).
+pub const FEW_STAGES: u32 = 4;
+
+/// How many texture stages a material has.
+pub fn stages(words: &Words) -> u32 {
+    (words[GENMODE] >> 10 & 15) + 1
+}
+
 const GENMODE: usize = 0;
 const ORDER: usize = 1;
 const CENV: usize = 9;
@@ -133,7 +141,33 @@ struct Queue {
 
 /// The most specialised pipelines made at once: they come in the middle of play, where the game
 /// needs the processors. Generic ones come as the game starts, and take every thread there is.
-const SPECIALISING: usize = 3;
+const SPECIALISING: usize = if cfg!(target_os = "linux") { 2 } else { 3 };
+
+/// Linux: the memory one compilation takes while it runs, in bytes. (Mesa's driver for AMD's
+/// cards, RADV, takes some hundreds of megabytes for each pipeline of the uber shader, for a second
+/// or two.)
+#[cfg(target_os = "linux")]
+const COMPILATION: u64 = 450 << 20;
+
+/// How many pipelines may be made at once where `available` bytes of memory are free: no more
+/// than a quarter of it for them all, and not more than four, which take 1.8 GB. Eight at once
+/// took 3.6 GB as the game started for the first time.
+#[cfg(target_os = "linux")]
+fn at_once(available: u64) -> usize {
+    (available / 4 / COMPILATION).clamp(1, 4) as usize
+}
+
+/// Gives the system back the memory a compilation took. Linux's C library keeps what is freed for
+/// the thread that had it, for good: with a compiling thread's peak of 400 MB kept for each, the
+/// game held 1.3 GB that nothing used, and more with each new place's materials. (It takes 10 to
+/// 20 ms, on the thread that compiled.)
+pub fn give_back() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: it only returns free memory, and may be called from any thread.
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
 
 struct Shared {
     queue: Mutex<Queue>,
@@ -144,12 +178,24 @@ struct Shared {
 pub struct Pool {
     shared: Arc<Shared>,
     threads: Vec<std::thread::JoinHandle<()>>,
+    /// Linux: the threads as the system numbers them, each once it runs (0 before).
+    #[cfg(target_os = "linux")]
+    ids: Vec<Arc<std::sync::atomic::AtomicI32>>,
     pub done: Receiver<Done>,
 }
 
 impl Pool {
-    /// How many threads to have: half the processors, within reason.
+    /// How many threads to have: half the processors, within reason, and on Linux no more than
+    /// there is memory for (see `at_once`).
     pub fn threads() -> usize {
+        #[cfg(target_os = "linux")]
+        let most = sb4_perf::system::available_memory().map_or(SPECIALISING, at_once);
+        #[cfg(not(target_os = "linux"))]
+        let most = usize::MAX;
+        Self::threads_by_processors().min(most)
+    }
+
+    fn threads_by_processors() -> usize {
         std::thread::available_parallelism().map_or(SPECIALISING, |n| (n.get() / 2).clamp(SPECIALISING, 8))
     }
 
@@ -158,13 +204,30 @@ impl Pool {
         let shared = Arc::new(Shared { queue: Mutex::new(Queue { jobs: Vec::new(), specialising: 0, stop: false }), wake: Condvar::new() });
         let (send, done) = std::sync::mpsc::channel();
         let build = Arc::new(build);
+        #[cfg(target_os = "linux")]
+        let ids: Vec<Arc<std::sync::atomic::AtomicI32>> = (0..threads).map(|_| Arc::default()).collect();
         let threads = (0..threads)
             .filter_map(|n| {
                 let (shared, send, build) = (shared.clone(), send.clone(), build.clone());
-                std::thread::Builder::new().name(format!("pipelines {n}")).spawn(move || work(&shared, &send, &|job| build(job, cache))).ok()
+                #[cfg(target_os = "linux")]
+                let id = ids[n].clone();
+                std::thread::Builder::new()
+                    .name(format!("pipelines {n}"))
+                    .spawn(move || {
+                        #[cfg(target_os = "linux")]
+                        id.store(priority::this_thread(), Ordering::Release);
+                        work(&shared, &send, &|job| build(job, cache))
+                    })
+                    .ok()
             })
             .collect();
-        Pool { shared, threads, done }
+        Pool {
+            shared,
+            threads,
+            #[cfg(target_os = "linux")]
+            ids,
+            done,
+        }
     }
 
     pub fn push(&self, job: Job) {
@@ -191,7 +254,11 @@ impl Pool {
             use windows_sys::Win32::System::Threading::{SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_BELOW_NORMAL};
             unsafe { SetThreadPriority(thread.as_raw_handle(), if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_BELOW_NORMAL }) };
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        for id in self.ids.iter().map(|id| id.load(Ordering::Acquire)).filter(|&id| id > 0) {
+            priority::step_back(id, !on);
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         let _ = on;
     }
 
@@ -241,7 +308,12 @@ fn work(shared: &Shared, send: &Sender<Done>, build: &dyn Fn(&Job) -> Result<vk:
             queue.specialising += special;
             drop(queue);
             let building = sb4_perf::timing();
+            let began = std::time::Instant::now();
             let pipeline = build(&job);
+            // (One the cache had took no memory to speak of.)
+            if began.elapsed() > std::time::Duration::from_millis(100) {
+                give_back();
+            }
             sb4_perf::slow(if special > 0 { "pipeline for a material made" } else { "generic pipeline made" }, building);
             let sent = send.send(Done { key: job.key, pipeline });
             queue = shared.queue.lock().unwrap();
@@ -277,6 +349,69 @@ fn lower_priority() {
         }
         // SAFETY: only the calling thread's own class is set.
         unsafe { pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) };
+    }
+    #[cfg(target_os = "linux")]
+    priority::step_back(priority::this_thread(), true);
+}
+
+/// Linux: how a thread steps back behind the others. As batch work it takes a processor from no
+/// thread that runs, which anyone may ask for and take back. A lower share of the processors
+/// (its niceness, which Linux keeps for each thread) is only for who may raise it again: by
+/// default a program may not, and the game would wait for its one pipeline at the low share.
+#[cfg(target_os = "linux")]
+pub(crate) mod priority {
+    /// A third of an ordinary thread's share of a processor that both want.
+    const NICE: i32 = 5;
+
+    /// The calling thread, as the system numbers it.
+    pub fn this_thread() -> i32 {
+        // SAFETY: it has no preconditions.
+        unsafe { libc::syscall(libc::SYS_gettid) as i32 }
+    }
+
+    /// The niceness of the program's ordinary threads (its first one's).
+    fn ordinary() -> i32 {
+        // SAFETY: only reads it.
+        unsafe { libc::getpriority(libc::PRIO_PROCESS, libc::getpid() as libc::id_t) }
+    }
+
+    /// Whether a thread that is nicer may go back to niceness `to` (see `RLIMIT_NICE` in
+    /// getrlimit(2)).
+    fn may_go_back(to: i32) -> bool {
+        let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+        // SAFETY: the call fills in the structure.
+        unsafe { libc::getrlimit(libc::RLIMIT_NICE, &mut limit) == 0 && i64::try_from(limit.rlim_cur).unwrap_or(i64::MAX) >= i64::from(20 - to) }
+    }
+
+    /// Thread `id` of this program steps back behind the others (`back`), or takes its turn
+    /// with them again.
+    pub fn step_back(id: i32, back: bool) {
+        let ordinary = ordinary();
+        // SAFETY: both only set how the thread is scheduled; for one that has ended they fail.
+        unsafe {
+            let policy = if back { libc::SCHED_BATCH } else { libc::SCHED_OTHER };
+            libc::sched_setscheduler(id, policy, &libc::sched_param { sched_priority: 0 });
+            if may_go_back(ordinary) {
+                libc::setpriority(libc::PRIO_PROCESS, id as libc::id_t, (ordinary + if back { NICE } else { 0 }).min(19));
+            }
+        }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn a_thread_that_stepped_back_takes_its_turn_again() {
+        std::thread::spawn(|| {
+            let id = this_thread();
+            let now = || unsafe { (libc::sched_getscheduler(id), libc::getpriority(libc::PRIO_PROCESS, id as libc::id_t)) };
+            let before = now();
+            assert_eq!(before.0, libc::SCHED_OTHER);
+            step_back(id, true);
+            assert_eq!(now(), (libc::SCHED_BATCH, if may_go_back(before.1) { (before.1 + NICE).min(19) } else { before.1 }));
+            step_back(id, false);
+            assert_eq!(now(), before);
+        })
+        .join()
+        .unwrap();
     }
 }
 
@@ -394,6 +529,12 @@ pub fn save_cache(path: &Path, shader: &[u8], data: &[u8]) -> std::io::Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn no_more_pipelines_are_made_at_once_than_there_is_memory_for() {
+        assert_eq!([0, 2 << 30, 4 << 30, 8 << 30, 64 << 30].map(at_once), [1, 1, 2, 4, 4]);
+    }
 
     #[test]
     fn unused_stages_and_lights_leave_no_trace() {

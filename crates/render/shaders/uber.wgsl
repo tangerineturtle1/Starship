@@ -2014,68 +2014,75 @@ fn tev_combine(color0: vec4<f32>, color1: vec4<f32>) -> vec4<i32> {
     coords = genmode & 15u;
     ind_stages = (genmode >> 16u) & 7u;
 
-    // The loops are written out for the specialised pipelines, where nothing is left to decide.
-    if (spec_generic != 0u) {
-        for (var i = 0u; i < 4u; i++) {
-            ind_lookup(i);
-        }
-        for (var s = 0u; s < stages; s++) {
-            tev_stage(s);
-        }
-    } else {
-        ind_lookup(0u);
-        ind_lookup(1u);
-        ind_lookup(2u);
-        ind_lookup(3u);
-        if (stages > 0u) {
-            tev_stage(0u);
-        }
-        if (stages > 1u) {
-            tev_stage(1u);
-        }
-        if (stages > 2u) {
-            tev_stage(2u);
-        }
-        if (stages > 3u) {
-            tev_stage(3u);
-        }
-        if (stages > 4u) {
-            tev_stage(4u);
-        }
-        if (stages > 5u) {
-            tev_stage(5u);
-        }
-        if (stages > 6u) {
-            tev_stage(6u);
-        }
-        if (stages > 7u) {
-            tev_stage(7u);
-        }
-        if (stages > 8u) {
-            tev_stage(8u);
-        }
-        if (stages > 9u) {
-            tev_stage(9u);
-        }
-        if (stages > 10u) {
-            tev_stage(10u);
-        }
-        if (stages > 11u) {
-            tev_stage(11u);
-        }
-        if (stages > 12u) {
-            tev_stage(12u);
-        }
-        if (stages > 13u) {
-            tev_stage(13u);
-        }
-        if (stages > 14u) {
-            tev_stage(14u);
-        }
-        if (stages > 15u) {
-            tev_stage(15u);
-        }
+    // The loops are written out for the specialised pipelines, where nothing is left to decide. Each
+    // call is a copy of the stage in what the driver compiles, which it throws away only after
+    // it has taken them all in: so each build of this shader has only what its pipelines run (see
+    // `shaders` in tools/shaders). With all of it in every one, a pipeline took AMD's driver
+    // 400 MB and two seconds, and the path tracer, which calls this from many places, gigabytes
+    // and half a minute.
+//#if LOOPS
+    for (var i = 0u; i < 4u; i++) {
+        ind_lookup(i);
     }
+    for (var s = 0u; s < stages; s++) {
+        tev_stage(s);
+    }
+//#else
+    ind_lookup(0u);
+    ind_lookup(1u);
+    ind_lookup(2u);
+    ind_lookup(3u);
+    if (stages > 0u) {
+        tev_stage(0u);
+    }
+    if (stages > 1u) {
+        tev_stage(1u);
+    }
+    if (stages > 2u) {
+        tev_stage(2u);
+    }
+    if (stages > 3u) {
+        tev_stage(3u);
+    }
+//#if !FEW_STAGES
+    if (stages > 4u) {
+        tev_stage(4u);
+    }
+    if (stages > 5u) {
+        tev_stage(5u);
+    }
+    if (stages > 6u) {
+        tev_stage(6u);
+    }
+    if (stages > 7u) {
+        tev_stage(7u);
+    }
+    if (stages > 8u) {
+        tev_stage(8u);
+    }
+    if (stages > 9u) {
+        tev_stage(9u);
+    }
+    if (stages > 10u) {
+        tev_stage(10u);
+    }
+    if (stages > 11u) {
+        tev_stage(11u);
+    }
+    if (stages > 12u) {
+        tev_stage(12u);
+    }
+    if (stages > 13u) {
+        tev_stage(13u);
+    }
+    if (stages > 14u) {
+        tev_stage(14u);
+    }
+    if (stages > 15u) {
+        tev_stage(15u);
+    }
+//#endif
+//#endif
     return vec4<i32>(regs[last_c].rgb, regs[last_a].a) & vec4<i32>(255);
 }
 
@@ -2098,6 +2105,10 @@ fn to_signal(light: vec3<f32>) -> vec3<f32> {
 // with no shadow on it.)
 const TRACED_FARTHEST: f32 = 65000.0;
 
+// The light of what is seen through is traced for one pixel of each this many by this many (the
+// first of them), and taken between those that show the same surface (see `see_through_at`).
+const SEE_THROUGH_RATE: u32 = 2u;
+
 // How much a surface the game does not light gives light of its own, by its colour (the display's
 // signal), 0-1: lava and embers, red to orange to yellow with next to no blue, which nothing that
 // is only lit has so bright (wood and sand have a quarter of their red in blue). The crust on
@@ -2112,6 +2123,29 @@ fn glows_by_color(c: vec3<f32>) -> f32 {
 }
 
 //#if !PATHTRACE
+// The light traced for the surface seen through at pixel `p`, `far` in front of the camera, from
+// the half of `traced_see_through` that starts `across` along: between the pixels round it that
+// were traced and show that surface. Its alpha: 0 where none does.
+fn see_through_at(p: vec2<i32>, far: f32, across: i32) -> vec4<f32> {
+    let rate = i32(SEE_THROUGH_RATE);
+    let size = vec2<i32>(textureDimensions(traced_see_through)) / vec2<i32>(2, 1);
+    let corner = p / rate;
+    let f = vec2<f32>(p - corner * rate) / f32(rate);
+    var sum = vec4<f32>(0.0);
+    for (var i = 0; i < 4; i++) {
+        let w = select(1.0 - f.x, f.x, (i & 1) == 1) * select(1.0 - f.y, f.y, i >= 2);
+        let q = corner + vec2<i32>(i & 1, i >> 1u);
+        if (w <= 0.0 || any(q >= size)) {
+            continue;
+        }
+        let l = textureLoad(traced_see_through, vec2<i32>(q.x + across, q.y), 0);
+        if (l.a > 0.0 && abs(l.a - far) <= far * 0.03 + 0.5) {
+            sum += vec4<f32>(l.rgb, 1.0) * w;
+        }
+    }
+    return vec4<f32>(sum.rgb / max(sum.a, 1e-4), sum.a);
+}
+
 // Path tracing: the surface's colour `a` as the console lights it, times the part of the light
 // there would be in the open that reaches it, as traced (see `cs_direct`), plus what it reflects.
 // The colour of a surface the game does not light is its light (baked into it), all of it
@@ -2176,20 +2210,16 @@ fn traced_light(in: Varyings, a: vec4<i32>) -> vec4<i32> {
         // (as far in front of the camera: `here.z` is w), else as in the open.
         // (Not where it shows a copy of the screen, water or ice, which is given what it
         // reflects alone: bit 22.)
-        let layer = textureLoad(traced_see_through, place, 0);
-        let same = layer.a > 0.0 && abs(layer.a - far) <= far * 0.03 + 0.5 && (pc.native_lod & 0x400000u) == 0u;
-        diffuse = select(vec3<f32>(1.0), layer.rgb, same);
+        let layer = see_through_at(place, far, 0);
+        diffuse = select(vec3<f32>(1.0), layer.rgb, layer.a > 0.0 && (pc.native_lod & 0x400000u) == 0u);
         specular = vec3<f32>(0.0);
         // And what it reflects, if it is the surface that does (as far in front of the camera),
         // as much as its alpha lets it cover what is behind (as smoke does: divided by the
         // alpha, faint water and spray came out milky).
-        let across = textureDimensions(traced_see_through).x / 2u;
-        if (across >= textureDimensions(traced_diffuse).x) {
-            let shine = textureLoad(traced_see_through, place + vec2<i32>(i32(across), 0), 0);
-            if (shine.a > 0.0 && abs(shine.a - far) <= far * 0.03 + 0.5) {
-                specular = shine.rgb;
-            }
-        }
+        // (Its alpha: how many of the pixels traced round it show it, so that it fades out where
+        // what is reflected ends.)
+        let shine = see_through_at(place, far, i32(textureDimensions(traced_see_through).x / 2u));
+        specular = shine.rgb * shine.a;
     }
     let lit = to_linear(vec3<f32>(a.rgb) / 255.0);
     if (!lit0 && !lit1 && (pc.native_lod & 0x100000u) == 0u) {

@@ -374,7 +374,15 @@ fn process_usage() -> (u64, u64, Option<Duration>) {
     }
 }
 
-#[cfg(not(any(windows, target_os = "macos")))]
+/// The process's resident memory, the part of it that is its own (with what of that is swapped
+/// out), and its CPU time (user and system) so far; 0 for what the kernel does not say.
+#[cfg(target_os = "linux")]
+fn process_usage() -> (u64, u64, Option<Duration>) {
+    let (private, resident, cpu) = sb4_perf::system::process_usage();
+    (resident.unwrap_or(0), private.unwrap_or(0), cpu)
+}
+
+#[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
 fn process_usage() -> (u64, u64, Option<Duration>) {
     (0, 0, None)
 }

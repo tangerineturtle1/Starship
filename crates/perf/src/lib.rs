@@ -78,6 +78,11 @@ pub fn since_process_start() -> Duration {
             return Duration::from_nanos((ticks(&now) - ticks(&created)) * 100);
         }
     }
+    // (Linux counts it in hundredths of a second.)
+    #[cfg(target_os = "linux")]
+    if let Some(since) = system::since_process_start() {
+        return since;
+    }
     static FIRST: OnceLock<Instant> = OnceLock::new();
     FIRST.get_or_init(Instant::now).elapsed()
 }
@@ -398,6 +403,23 @@ mod tests {
         set_mode(OFF);
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_process_began_a_moment_ago_and_not_at_the_first_question() {
+        let since = since_process_start();
+        // As the file's own time has it (a process's folder in `/proc` is as old as it is only to
+        // who first looks, so the parent's clock is asked: a child that sleeps is timed here).
+        let began = Instant::now();
+        let mut child = std::process::Command::new("sleep").arg("0.3").spawn().unwrap();
+        let of_child = system::since_start_of(&child.id().to_string()).unwrap();
+        assert!(of_child <= began.elapsed() + Duration::from_millis(20), "{of_child:?}");
+        std::thread::sleep(Duration::from_millis(150));
+        let later = system::since_start_of(&child.id().to_string()).unwrap();
+        assert!((Duration::from_millis(120)..Duration::from_secs(5)).contains(&later), "{later:?}");
+        child.wait().unwrap();
+        assert!(since < Duration::from_secs(3600) && since_process_start() >= since);
+    }
+
     #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     #[test]
     fn the_sampler_sees_a_busy_thread_and_the_memory() {
@@ -408,11 +430,15 @@ mod tests {
             .name("burner".into())
             .spawn(|| {
                 let end = Instant::now() + std::time::Duration::from_millis(2200);
-                let mut n = 0u64;
+                // Memory of the program's own, written to so that it is really there: the test
+                // program alone has less than a megabyte on Linux.
+                let held = std::hint::black_box(vec![1u8; 4 << 20]);
+                let mut n = u64::from(held[held.len() / 2]);
                 while Instant::now() < end {
                     n = n.wrapping_mul(31).wrapping_add(1);
                     std::hint::black_box(n);
                 }
+                drop(held);
             })
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(1900));

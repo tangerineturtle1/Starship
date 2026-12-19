@@ -225,7 +225,8 @@ fn raise_timer_resolution() {}
 
 /// What the timer thread and the threads that run the game's code do first: where the system
 /// has a way to ask, they are scheduled ahead of background work, as they must keep their pace
-/// (macOS), and they are given a stack to report a fault from.
+/// (macOS), or woken from a sleep when it is over and not up to 50 microseconds later, put
+/// together with other programs' (Linux), and they are given a stack to report a fault from.
 pub(crate) fn start_thread() {
     crash::prepare_thread();
     #[cfg(target_os = "macos")]
@@ -237,6 +238,11 @@ pub(crate) fn start_thread() {
         const USER_INTERACTIVE: u32 = 0x21;
         // SAFETY: the call only sets the scheduling class of the thread it is made on.
         unsafe { pthread_set_qos_class_self_np(USER_INTERACTIVE, 0) };
+    }
+    #[cfg(target_os = "linux")]
+    // SAFETY: the call only sets how exactly the calling thread's sleeps end, in nanoseconds.
+    unsafe {
+        libc::prctl(libc::PR_SET_TIMERSLACK, 1 as libc::c_ulong);
     }
 }
 

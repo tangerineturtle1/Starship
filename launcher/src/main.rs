@@ -131,6 +131,21 @@ fn run() -> Result<(), String> {
             "--dolphin" => options.dolphin = Some(PathBuf::from(value(&mut i, "--dolphin")?)),
             "--own-game-only" => options.own_game_only = true,
             "--game-arg" => options.game_args.push(value(&mut i, "--game-arg")?),
+            "--wait-game" => {
+                let cfg_fd: i32 = value(&mut i, "--wait-game")?
+                    .parse()
+                    .map_err(|_| "--wait-game requires a file descriptor".to_string())?;
+                let exit_fd: i32 = value(&mut i, "--wait-game")?
+                    .parse()
+                    .map_err(|_| "--wait-game requires a file descriptor".to_string())?;
+                #[cfg(not(any(windows, target_os = "macos")))]
+                return app::run_game_waiter(cfg_fd, exit_fd);
+                #[cfg(any(windows, target_os = "macos"))]
+                {
+                    let _ = (cfg_fd, exit_fd);
+                    return Err("--wait-game is only used on Linux".into());
+                }
+            }
             "--save-list" => options.save_list = Some(value(&mut i, "--save-list")?),
             "--import-save" => options.import_save = Some(PathBuf::from(value(&mut i, "--import-save")?)),
             "--size" => {

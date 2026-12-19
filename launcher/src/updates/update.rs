@@ -258,59 +258,71 @@ impl Drop for Job {
     }
 }
 
-/// The same on macOS, which has no job objects: each program the build runs leads a process
-/// group of its own (see `run_command`), and the groups are ended when this is dropped. A
-/// launcher that is killed outright leaves them running.
-#[cfg(target_os = "macos")]
+/// The same on macOS and Linux, which have no job objects: each program the build runs leads a
+/// process group of its own (see `run_command`), and the groups are ended when this is dropped,
+/// or the launcher closes ([`end_builds`]). A launcher that is killed outright leaves them
+/// running on macOS; on Linux the program it started itself ends with it.
+#[cfg(unix)]
 pub struct Job(std::sync::Mutex<Vec<libc::pid_t>>);
 
-#[cfg(target_os = "macos")]
+/// The groups of every [`Job`] there is.
+#[cfg(unix)]
+static BUILDING: std::sync::Mutex<Vec<libc::pid_t>> = std::sync::Mutex::new(Vec::new());
+
+/// Ends the build that runs, if one does, as the launcher closes: the threads of a program that
+/// ends are just gone, and nothing they hold is dropped. The update's thread gets no further
+/// than waiting for what was ended (see [`Job::forget`]): the next start offers to go on or to go
+/// back, which this one has no time left for.
+#[cfg(unix)]
+pub fn end_builds() {
+    let groups = BUILDING.lock().unwrap_or_else(|e| e.into_inner());
+    groups.iter().for_each(|group| end_group(*group));
+    std::mem::forget(groups);
+}
+
+#[cfg(unix)]
+fn end_group(group: libc::pid_t) {
+    if group > 1 {
+        // SAFETY: the group is one this launcher started; one that has ended is not there and
+        // the call only fails.
+        unsafe {
+            libc::killpg(group, libc::SIGKILL);
+        }
+    }
+}
+
+#[cfg(unix)]
 impl Job {
     pub fn new() -> Option<Job> {
         Some(Job(std::sync::Mutex::new(Vec::new())))
     }
 
     pub fn add(&self, child: &std::process::Child) {
+        let group = child.id() as libc::pid_t;
+        BUILDING.lock().unwrap_or_else(|e| e.into_inner()).push(group);
         if let Ok(mut groups) = self.0.lock() {
-            groups.push(child.id() as libc::pid_t);
+            groups.push(group);
         }
     }
 
     /// A program given to it has ended and been waited for: its group's number may now be given
     /// to another program's, which must not be ended with the build's.
     pub fn forget(&self, child: &std::process::Child) {
+        let ended = child.id() as libc::pid_t;
+        BUILDING.lock().unwrap_or_else(|e| e.into_inner()).retain(|group| *group != ended);
         if let Ok(mut groups) = self.0.lock() {
-            groups.retain(|group| *group != child.id() as libc::pid_t);
+            groups.retain(|group| *group != ended);
         }
     }
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 impl Drop for Job {
     fn drop(&mut self) {
         let groups = self.0.get_mut().map(std::mem::take).unwrap_or_default();
-        for group in groups.into_iter().filter(|group| *group > 1) {
-            // SAFETY: the group is one this launcher started; one that has ended is not there
-            // and the call only fails.
-            unsafe {
-                libc::killpg(group, libc::SIGKILL);
-            }
-        }
+        BUILDING.lock().unwrap_or_else(|e| e.into_inner()).retain(|group| !groups.contains(group));
+        groups.into_iter().for_each(end_group);
     }
-}
-
-#[cfg(not(any(windows, target_os = "macos")))]
-pub struct Job;
-
-#[cfg(not(any(windows, target_os = "macos")))]
-impl Job {
-    pub fn new() -> Option<Job> {
-        None
-    }
-
-    pub fn add(&self, _child: &std::process::Child) {}
-
-    pub fn forget(&self, _child: &std::process::Child) {}
 }
 
 /// One program the build runs.
@@ -488,16 +500,21 @@ fn run_command(
         const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
         process.creation_flags(CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS);
     }
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
         // A group of its own, so that the `Job` can end it with everything it has started; and
-        // a lower priority, so that the Mac stays pleasant to use while it builds.
+        // a lower priority, so that the computer stays pleasant to use while it builds.
         process.process_group(0);
-        // SAFETY: only `setpriority` runs between the fork and the exec, which is safe there.
+        // SAFETY: only system calls that are safe there run between the fork and the exec.
         unsafe {
             process.pre_exec(|| {
                 libc::setpriority(libc::PRIO_PROCESS, 0, 10);
+                // A group of its own does not hear Ctrl+C in the launcher's terminal: it ends
+                // with the launcher however that ends. (With the thread that started it, to be
+                // exact, which waits for it.)
+                #[cfg(target_os = "linux")]
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL as libc::c_ulong);
                 Ok(())
             });
         }
@@ -1135,6 +1152,30 @@ mod tests {
         let failure = run_update(&plan, &mut |_| {}).unwrap_err();
         assert!(failure.error.plain().contains("could not compile"), "{}", failure.error.plain());
         assert!(std::fs::read_to_string(&plan.files.log).unwrap().contains("building the game failed (exit code: 101)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_job_that_is_dropped_ends_what_its_programs_started_too() {
+        use std::os::unix::process::CommandExt;
+        // A program that starts another, says which, and waits for it, as cargo does rustc.
+        let mut command = Command::new("sh");
+        command.args(["-c", "sleep 60 & echo $!; wait"]).stdout(Stdio::piped()).process_group(0);
+        let mut child = command.spawn().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(child.stdout.take().unwrap()).read_line(&mut line).unwrap();
+        let started: u32 = line.trim().parse().unwrap();
+        assert!(process_alive(started));
+        let job = Job::new().unwrap();
+        job.add(&child);
+        drop(job);
+        assert!(child.wait().unwrap().code().is_none(), "ended by a signal");
+        let since = Instant::now();
+        while process_alive(started) && since.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(!process_alive(started));
+        assert!(!BUILDING.lock().unwrap().contains(&(child.id() as libc::pid_t)));
     }
 
     #[cfg(windows)]

@@ -571,7 +571,7 @@ pub fn preflight(root: &Path, game: &Path, wanted: &Wanted) -> AnyResult<()> {
     if let Err(e) = load_dol(game) {
         return Err(format!("{e}: the folder must be your extracted game (it holds `sys/main.dol`); extract the disc again with `sb4 extract <disc image>` or the launcher's Game Files screen").into());
     }
-    let longest = longest_path(root);
+    let longest = if cfg!(windows) { longest_path(root) } else { 0 };
     if longest > 255 {
         return Err(format!(
             "this folder is too deep for Windows: its longest file path would be {longest} characters, and Windows opens at most 260. Move the checkout to a short folder such as C:\\FaceShip and run `sb4 build` there"

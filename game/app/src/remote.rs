@@ -260,6 +260,9 @@ pub fn hle_kpad_read_ex(c: &mut Cpu) {
     let (chan, records, length, result) = (c.r[3], c.r[4], c.r[5], c.r[6]);
     let mem = c.mem;
     // The first player's remote is always there; the second player's while there is one.
+    if chan == 0 {
+        crate::menus::before_read();
+    }
     let remote = match chan {
         0 => Some(sb4_input::sample()),
         1 => sb4_input::sample_second(),

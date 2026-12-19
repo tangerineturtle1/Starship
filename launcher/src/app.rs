@@ -27,10 +27,11 @@ use sb4_look::page;
 use sb4_look::settings::message_box;
 use sb4_settings::Settings;
 use std::cell::Cell;
+use std::ffi::OsString;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::mpsc::{Receiver, channel};
 
 /// How the launcher was started.
@@ -324,6 +325,14 @@ fn start_sdl() {
 pub fn run(options: Options) -> Result<(), String> {
     #[cfg(not(any(windows, target_os = "macos")))]
     start_sdl();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let launch_exe = std::env::current_exe().ok();
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let launch_args: Vec<OsString> = reopen_args(std::env::args_os().skip(1));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let handoff: Arc<Mutex<Option<GameLaunchSpec>>> = Arc::new(Mutex::new(None));
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let handoff_slot = Arc::clone(&handoff);
     let settings_path = options
         .settings_path
         .clone()
@@ -391,6 +400,12 @@ pub fn run(options: Options) -> Result<(), String> {
         WINDOW_TITLE,
         native,
         Box::new(move |cc| match LauncherApp::new(cc, options, state, look) {
+            #[cfg(not(any(windows, target_os = "macos")))]
+            Some(mut app) => {
+                app.handoff = Some(handoff_slot);
+                Ok(Box::new(app) as Box<dyn eframe::App>)
+            }
+            #[cfg(any(windows, target_os = "macos"))]
             Some(app) => Ok(Box::new(app) as Box<dyn eframe::App>),
             None => Err("the game's look could not be uploaded to the graphics card".into()),
         }),
@@ -407,7 +422,13 @@ pub fn run(options: Options) -> Result<(), String> {
              Updating macOS usually fixes this."
         ),
         e => e.to_string(),
-    })
+    })?;
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    if let Some(spec) = handoff.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        spawn_game_waiter(spec, launch_exe, launch_args)?;
+    }
+    Ok(())
 }
 
 pub struct LauncherApp {
@@ -451,6 +472,36 @@ pub struct LauncherApp {
     leaving: Leaving,
     /// The game that raised it, and is being ended by the system meanwhile: not one that runs.
     leaving_pid: Option<u32>,
+    /// Linux: once the player clicks Play, defer game startup to a tiny non-GUI waiter process so
+    /// the launcher exits cleanly (closing its Wayland socket/window) before the game window opens.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    handoff: Option<Arc<Mutex<Option<GameLaunchSpec>>>>,
+    #[cfg(not(any(windows, target_os = "macos")))]
+    closing_for_game: bool,
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+const AFTER_GAME_FAILURE_ENV: &str = "SB4_LAUNCHER_GAME_FAILURE";
+
+#[cfg(not(any(windows, target_os = "macos")))]
+struct GameHandoff {
+    child: Child,
+    pipe: Option<std::io::PipeReader>,
+    launch: GameLaunchSpec,
+    started: std::time::SystemTime,
+    log_path: PathBuf,
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GameLaunchSpec {
+    exe: PathBuf,
+    settings_path: PathBuf,
+    nand: Option<PathBuf>,
+    game_args: Vec<String>,
+    calibrate: bool,
+    again: bool,
+    timings_ms: Option<(u64, u64)>,
 }
 
 /// The event a game raises when it is to be started again and has written everything it had to
@@ -458,6 +509,9 @@ pub struct LauncherApp {
 struct Leaving {
     #[cfg(windows)]
     event: isize,
+    /// Linux: what the game said through its pipe (see [`launcher_pipe`]).
+    #[cfg(not(any(windows, target_os = "macos")))]
+    said: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Leaving {
@@ -470,9 +524,14 @@ impl Leaving {
         Leaving { event: event as isize }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     fn new() -> Leaving {
         Leaving {}
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    fn new() -> Leaving {
+        Leaving { said: Arc::default() }
     }
 
     /// A game is about to start: what an earlier one raised is over.
@@ -482,6 +541,8 @@ impl Leaving {
         unsafe {
             windows_sys::Win32::System::Threading::ResetEvent(self.event as _);
         }
+        #[cfg(not(any(windows, target_os = "macos")))]
+        self.said.store(false, std::sync::atomic::Ordering::Release);
     }
 
     /// A game has said that it is to be started again.
@@ -489,8 +550,10 @@ impl Leaving {
         #[cfg(windows)]
         // SAFETY: as above.
         return unsafe { windows_sys::Win32::System::Threading::WaitForSingleObject(self.event as _, 0) == 0 };
-        #[cfg(not(windows))]
-        false
+        #[cfg(target_os = "macos")]
+        return false;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        self.said.load(std::sync::atomic::Ordering::Acquire)
     }
 }
 
@@ -556,6 +619,14 @@ impl LauncherApp {
         let music_seconds = look.music.as_ref().map_or(0.0, Music::seconds);
         audio.set_music(look.music.clone());
         let theme = Theme::from_assets(&cc.egui_ctx, look)?;
+        #[cfg(not(any(windows, target_os = "macos")))]
+        if options.screenshot.is_none()
+            && let Ok(failure) = std::env::var(AFTER_GAME_FAILURE_ENV)
+            && !failure.is_empty()
+        {
+            let lines: Vec<String> = failure.lines().map(str::to_string).collect();
+            state.show_modal("The game stopped", lines);
+        }
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(1, |d| d.as_nanos() as u64)
@@ -587,6 +658,10 @@ impl LauncherApp {
             seen: Seen { in_view: true, looked_at: f64::NEG_INFINITY },
             leaving: Leaving::new(),
             leaving_pid: None,
+            #[cfg(not(any(windows, target_os = "macos")))]
+            handoff: None,
+            #[cfg(not(any(windows, target_os = "macos")))]
+            closing_for_game: false,
         })
     }
 
@@ -746,7 +821,14 @@ impl LauncherApp {
                 self.leaving_pid = Some(child.id());
             }
             if !matches!(ended, Ok(None)) || leaving {
-                self.child = None;
+                let child = self.child.take();
+                // (Linux keeps a process that has ended until it is waited for.)
+                #[cfg(not(any(windows, target_os = "macos")))]
+                if let Some(mut child) = child.filter(|_| leaving) {
+                    std::thread::spawn(move || child.wait());
+                }
+                #[cfg(any(windows, target_os = "macos"))]
+                drop(child);
                 self.state.game_running = false;
                 // Restart Game, chosen in the game's settings menu: started again from here,
                 // the launcher staying behind it as it was.
@@ -809,60 +891,59 @@ impl LauncherApp {
             return;
         }
         let checked = began.elapsed();
-        let mut command = Command::new(&exe);
-        // Whole, since the game starts in its own folder: it finds the same settings file, and
-        // the same dump folder beside it, as the launcher shows.
-        let settings = std::path::absolute(&self.state.settings_path).unwrap_or_else(|_| self.state.settings_path.clone());
-        command.arg("--settings").arg(settings);
-        // The game leaves Restart Game to the launcher: it ends, and is started again here.
-        command.arg(sb4_settings::FROM_LAUNCHER).arg(std::process::id().to_string());
-        // The save is where the launcher shows it, also when that was asked for on its command line.
-        if let Some(nand) = &self.options.nand {
-            command.arg("--nand").arg(std::path::absolute(nand).unwrap_or_else(|_| nand.clone()));
-        }
-        command.args(&self.options.game_args);
-        if calibrate {
-            command.arg("--hdr-calibration");
-        }
-        if let Some(dir) = exe.parent() {
-            command.current_dir(dir);
-        }
-        // The game is a console program, so that run from a terminal its messages show there.
-        // Started from here it gets no console window, and its messages go to `game.log` beside
-        // the settings.
-        #[cfg(windows)]
+        #[cfg(not(any(windows, target_os = "macos")))]
+        if self.options.screenshot.is_none()
+            && !self.state.would_ask_to_quit()
+            && let Some(slot) = &self.handoff
         {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
+            if let Some(sound) = &self.theme.sounds.play {
+                self.audio.play(sound, 1.0);
+            }
+            let spec = GameLaunchSpec {
+                exe,
+                settings_path: self.state.settings_path.clone(),
+                nand: self.options.nand.clone(),
+                game_args: self.options.game_args.clone(),
+                calibrate,
+                again,
+                timings_ms: Some((prepared.as_millis() as u64, (checked - prepared).as_millis() as u64)),
+            };
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(spec);
+            self.audio.set_levels(0.0, 0.0);
+            self.closing_for_game = true;
+            self.ctx.send_viewport_cmd(ViewportCommand::Close);
+            self.ctx.request_repaint();
+            return;
         }
-        let log_path = game_log_path(&self.state.settings_path);
-        if again {
-            // The end of the game that is started again stays to be read beside the new one's log.
-            let _ = std::fs::rename(&log_path, log_path.with_file_name("game.previous.log"));
-        }
-        if let Ok(mut log) = std::fs::File::create(&log_path)
-            && let Ok(err) = log.try_clone()
-        {
-            // How long Play took before the game's program began: its own lines say when each
-            // step of its start came, counted from there.
-            let _ = writeln!(
-                log,
-                "[start] launcher: files and settings checked in {} ms, game's program found in {} ms",
-                prepared.as_millis(),
-                (checked - prepared).as_millis()
-            );
-            command.stdout(log).stderr(err);
-        }
+        let mut command = build_game_command(
+            &exe,
+            &self.state.settings_path,
+            self.options.nand.as_deref(),
+            &self.options.game_args,
+            calibrate,
+            again,
+            Some((prepared, checked - prepared)),
+        );
         self.leaving.clear();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let pipe = launcher_pipe(&mut command);
         let spawned = command.spawn();
         match spawned {
             Ok(child) => {
                 if let Some(sound) = &self.theme.sounds.play {
                     self.audio.play(sound, 1.0);
                 }
-                // The launcher never closes itself: it waits behind the game, saying so.
+                // The launcher stays open where closing it would drop an active update/extraction,
+                // during scripted screenshots, or on Windows/macOS.
+                #[cfg(any(windows, target_os = "macos"))]
                 wake_when_ended(child.id(), &self.leaving, self.ctx.clone());
+                #[cfg(not(any(windows, target_os = "macos")))]
+                if let Some((reader, writer)) = pipe {
+                    // The game has its own copy of this end: with it gone here, the pipe ends
+                    // as the game does.
+                    drop(writer);
+                    wake_when_ended(child.id(), reader, &self.leaving, self.ctx.clone());
+                }
                 self.child = Some(child);
                 self.game_started = std::time::SystemTime::now();
                 self.state.game_running = true;
@@ -892,6 +973,8 @@ impl LauncherApp {
         // In the same working folder, which a path among the arguments may start from.
         let mut command = Command::new(&exe);
         command.args(whole_paths(std::env::args_os().skip(1)));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        command.env_remove(AFTER_GAME_FAILURE_ENV);
         if let Some(dir) = exe.parent() {
             command.current_dir(dir);
         }
@@ -1291,10 +1374,21 @@ fn refresh_period(window: Option<isize>) -> Option<f64> {
     (20.0..=1000.0).contains(&rate).then(|| 1.0 / rate)
 }
 
-/// Elsewhere vsync is left to do it, and a sixtieth of a second is the pace.
-#[cfg(not(windows))]
+/// On macOS vsync is left to do it, and a sixtieth of a second is the pace.
+#[cfg(target_os = "macos")]
 fn refresh_period(_window: Option<isize>) -> Option<f64> {
     None
+}
+
+/// Linux: how long one refresh of the screen the window is on takes, in seconds, from the
+/// `monitors` as SDL lists them. Which of them it is, the window system tells by its size in
+/// pixels alone (`size`); where that fits several, or none, it is the fastest of those, as vsync
+/// holds the launcher back to the screen's own rate.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn refresh_period(monitors: &[crate::monitors::Monitor], size: Option<(u32, u32)>) -> Option<f64> {
+    let fastest = |fits: &dyn Fn(&crate::monitors::Mode) -> bool| monitors.iter().map(|m| &m.current).filter(|mode| fits(mode)).map(|mode| mode.refresh).max();
+    let rate = fastest(&|mode| Some((mode.width, mode.height)) == size).or_else(|| fastest(&|_| true))?;
+    (20..=1000).contains(&rate).then(|| 1.0 / f64::from(rate))
 }
 
 /// Has the window look at once when the process `pid` (the game) ends: while nobody sees the
@@ -1323,8 +1417,51 @@ fn wake_when_ended(pid: u32, leaving: &Leaving, ctx: egui::Context) {
     });
 }
 
-/// Elsewhere the launcher's own looks do (at most a quarter of a second late).
-#[cfg(not(windows))]
+/// Linux: gives the game about to be started by `command` the writing end of a pipe, and says
+/// which it is in [`sb4_settings::LAUNCHER_PIPE`]. A byte through it says that the game is to be
+/// started again and everything it had to write is on disk; its end, that the game has ended.
+/// None where no pipe could be made: the launcher's own looks do then.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn launcher_pipe(command: &mut Command) -> Option<(std::io::PipeReader, std::io::PipeWriter)> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    let (reader, writer) = std::io::pipe().ok()?;
+    let fd = writer.as_raw_fd();
+    command.env(sb4_settings::LAUNCHER_PIPE, fd.to_string());
+    // SAFETY: only `fcntl` runs between the fork and the exec, which is safe there. It is the
+    // game's own copy that is kept through the exec: no other program started here gets one.
+    unsafe {
+        command.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+    Some((reader, writer))
+}
+
+/// Linux: the same, from the game's pipe (see [`launcher_pipe`]).
+#[cfg(not(any(windows, target_os = "macos")))]
+fn wake_when_ended(pid: u32, mut pipe: std::io::PipeReader, leaving: &Leaving, ctx: egui::Context) {
+    use std::io::Read;
+    let said = leaving.said.clone();
+    let _ = std::thread::Builder::new().name("game-ends".into()).spawn(move || {
+        if matches!(pipe.read(&mut [0]), Ok(1)) {
+            said.store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            // The pipe ends a moment before the process can be waited for. It is left to be
+            // waited for by the launcher, which asks how it ended.
+            // SAFETY: the structure is plain data, filled in by the call.
+            unsafe {
+                let mut info: libc::siginfo_t = std::mem::zeroed();
+                libc::waitid(libc::P_PID, pid as libc::id_t, &mut info, libc::WEXITED | libc::WNOWAIT);
+            }
+        }
+        ctx.request_repaint();
+    });
+}
+
+/// On macOS the launcher's own looks do (at most a quarter of a second late).
+#[cfg(target_os = "macos")]
 fn wake_when_ended(_pid: u32, _leaving: &Leaving, _ctx: egui::Context) {}
 
 /// The window's handle, as a number, for [`window_in_view`].
@@ -1386,6 +1523,13 @@ fn window_in_view(window: isize) -> bool {
 #[cfg(not(windows))]
 fn window_in_view(_window: isize) -> bool {
     true
+}
+
+/// Whether a window that cannot be asked about (see [`window_of`]) counts as seen while it is not
+/// in front. Linux: Wayland tells no program what covers its window, and the game mostly covers
+/// all of it, so it does not while a game runs, and the game keeps the graphics card.
+fn counts_as_seen(beside_game: bool) -> bool {
+    cfg!(any(windows, target_os = "macos")) || !beside_game
 }
 
 /// How many frames a second the launcher draws at least while a game runs beside it: no more
@@ -1608,6 +1752,334 @@ fn game_failure_lines(log: &Path, status: std::process::ExitStatus, report: Opti
     shown
 }
 
+/// Builds the command that starts `exe`, sending its console output to `game.log` beside
+/// `settings_path`. When `again` is true (Restart Game), the earlier log stays as
+/// `game.previous.log`.
+fn build_game_command(
+    exe: &Path,
+    settings_path: &Path,
+    nand: Option<&Path>,
+    game_args: &[String],
+    calibrate: bool,
+    again: bool,
+    timings: Option<(std::time::Duration, std::time::Duration)>,
+) -> Command {
+    let mut command = Command::new(exe);
+    // Whole, since the game starts in its own folder: it finds the same settings file, and
+    // the same dump folder beside it, as the launcher shows.
+    let settings = std::path::absolute(settings_path).unwrap_or_else(|_| settings_path.to_path_buf());
+    command.arg("--settings").arg(settings);
+    // The game leaves Restart Game to the launcher: it ends, and is started again here.
+    command.arg(sb4_settings::FROM_LAUNCHER).arg(std::process::id().to_string());
+    // The save is where the launcher shows it, also when that was asked for on its command line.
+    if let Some(nand) = nand {
+        command.arg("--nand").arg(std::path::absolute(nand).unwrap_or_else(|_| nand.to_path_buf()));
+    }
+    command.args(game_args);
+    if calibrate {
+        command.arg("--hdr-calibration");
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    command.env_remove(AFTER_GAME_FAILURE_ENV);
+    if let Some(dir) = exe.parent() {
+        command.current_dir(dir);
+    }
+    // The game is a console program, so that run from a terminal its messages show there.
+    // Started from here it gets no console window, and its messages go to `game.log` beside
+    // the settings.
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    let log_path = game_log_path(settings_path);
+    if again {
+        // The end of the game that is started again stays to be read beside the new one's log.
+        let _ = std::fs::rename(&log_path, log_path.with_file_name("game.previous.log"));
+    }
+    if let Ok(mut log) = std::fs::File::create(&log_path)
+        && let Ok(err) = log.try_clone()
+    {
+        if let Some((prepared, found)) = timings {
+            let _ = writeln!(
+                log,
+                "[start] launcher: files and settings checked in {} ms, game's program found in {} ms",
+                prepared.as_millis(),
+                found.as_millis()
+            );
+        }
+        command.stdout(log).stderr(err);
+    }
+    command
+}
+
+/// Encodes the game-waiter handoff as length-prefixed byte chunks (safe for arbitrary Unix paths).
+#[cfg(not(any(windows, target_os = "macos")))]
+fn encode_waiter_spec(spec: &GameLaunchSpec, launch_exe: &Path, launch_args: &[OsString]) -> Vec<u8> {
+    use std::os::unix::ffi::OsStrExt;
+    let mut buf = Vec::new();
+    let push_bytes = |buf: &mut Vec<u8>, bytes: &[u8]| {
+        buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        buf.extend_from_slice(bytes);
+    };
+    let push_u64 = |buf: &mut Vec<u8>, value: u64| buf.extend_from_slice(&value.to_le_bytes());
+    push_bytes(&mut buf, launch_exe.as_os_str().as_bytes());
+    push_bytes(&mut buf, spec.exe.as_os_str().as_bytes());
+    push_bytes(&mut buf, spec.settings_path.as_os_str().as_bytes());
+    push_bytes(&mut buf, spec.nand.as_deref().map_or(&[][..], |p| p.as_os_str().as_bytes()));
+    buf.push(u8::from(spec.calibrate));
+    buf.push(u8::from(spec.again));
+    let (has_timings, prepared, found) = match spec.timings_ms {
+        Some((p, f)) => (1u8, p, f),
+        None => (0u8, 0, 0),
+    };
+    buf.push(has_timings);
+    push_u64(&mut buf, prepared);
+    push_u64(&mut buf, found);
+    push_u64(&mut buf, spec.game_args.len() as u64);
+    for arg in &spec.game_args {
+        push_bytes(&mut buf, arg.as_bytes());
+    }
+    push_u64(&mut buf, launch_args.len() as u64);
+    for arg in launch_args {
+        push_bytes(&mut buf, arg.as_os_str().as_bytes());
+    }
+    buf
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn decode_waiter_spec(data: &[u8]) -> Result<(GameLaunchSpec, PathBuf, Vec<OsString>), String> {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    let mut cursor = data;
+    let take_bytes = |c: &mut &[u8]| -> Result<Vec<u8>, String> {
+        let len_bytes: [u8; 4] = c.get(..4).and_then(|s| s.try_into().ok()).ok_or("truncated waiter spec")?;
+        let len = u32::from_le_bytes(len_bytes) as usize;
+        *c = &c[4..];
+        let body = c.get(..len).ok_or("truncated waiter spec body")?.to_vec();
+        *c = &c[len..];
+        Ok(body)
+    };
+    let take_u8 = |c: &mut &[u8]| -> Result<u8, String> {
+        let b = *c.first().ok_or("truncated waiter spec flag")?;
+        *c = &c[1..];
+        Ok(b)
+    };
+    let take_u64 = |c: &mut &[u8]| -> Result<u64, String> {
+        let bytes: [u8; 8] = c.get(..8).and_then(|s| s.try_into().ok()).ok_or("truncated waiter spec u64")?;
+        *c = &c[8..];
+        Ok(u64::from_le_bytes(bytes))
+    };
+    let take_path = |c: &mut &[u8]| -> Result<PathBuf, String> {
+        Ok(PathBuf::from(OsStr::from_bytes(&take_bytes(c)?)))
+    };
+
+    let launch_exe = take_path(&mut cursor)?;
+    let exe = take_path(&mut cursor)?;
+    let settings_path = take_path(&mut cursor)?;
+    let nand_bytes = take_bytes(&mut cursor)?;
+    let nand = (!nand_bytes.is_empty()).then(|| PathBuf::from(OsStr::from_bytes(&nand_bytes)));
+    let calibrate = take_u8(&mut cursor)? != 0;
+    let again = take_u8(&mut cursor)? != 0;
+    let has_timings = take_u8(&mut cursor)? != 0;
+    let prepared = take_u64(&mut cursor)?;
+    let found = take_u64(&mut cursor)?;
+    let timings_ms = has_timings.then_some((prepared, found));
+    let game_arg_count = take_u64(&mut cursor)? as usize;
+    let mut game_args = Vec::with_capacity(game_arg_count);
+    for _ in 0..game_arg_count {
+        let bytes = take_bytes(&mut cursor)?;
+        game_args.push(String::from_utf8(bytes).map_err(|_| "invalid utf-8 game arg")?);
+    }
+    let launch_arg_count = take_u64(&mut cursor)? as usize;
+    let mut launch_args = Vec::with_capacity(launch_arg_count);
+    for _ in 0..launch_arg_count {
+        launch_args.push(OsStr::from_bytes(&take_bytes(&mut cursor)?).to_os_string());
+    }
+    Ok((GameLaunchSpec { exe, settings_path, nand, game_args, calibrate, again, timings_ms }, launch_exe, launch_args))
+}
+
+/// Linux: spawns a tiny non-GUI `--wait-game` supervisor that waits until this GUI launcher
+/// process exits (closing its Wayland connection and unmapping its window completely), then runs
+/// the game and reopens the launcher when the game closes.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn spawn_game_waiter(spec: GameLaunchSpec, launch_exe: Option<PathBuf>, launch_args: Vec<OsString>) -> Result<(), String> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::process::CommandExt;
+
+    let exe = launch_exe.ok_or_else(|| "could not find the launcher program to supervise the game".to_string())?;
+    let payload = encode_waiter_spec(&spec, &exe, &launch_args);
+    let (cfg_reader, mut cfg_writer) = std::io::pipe().map_err(|e| format!("could not make launcher pipe: {e}"))?;
+    let (exit_reader, exit_writer) = std::io::pipe().map_err(|e| format!("could not make exit pipe: {e}"))?;
+    let cfg_fd = cfg_reader.as_raw_fd();
+    let exit_fd = exit_reader.as_raw_fd();
+
+    let mut command = Command::new(&exe);
+    command
+        .arg("--wait-game")
+        .arg(cfg_fd.to_string())
+        .arg(exit_fd.to_string())
+        .stdin(std::process::Stdio::null());
+    // SAFETY: `fcntl(F_SETFD, 0)` clears FD_CLOEXEC only for the two inherited waiter pipe ends.
+    unsafe {
+        command.pre_exec(move || {
+            for fd in [cfg_fd, exit_fd] {
+                if libc::fcntl(fd, libc::F_SETFD, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            Ok(())
+        });
+    }
+    let _waiter = command.spawn().map_err(|e| format!("Could not start launcher waiter: {e}"))?;
+    drop(cfg_reader);
+    drop(exit_reader);
+    let _ = cfg_writer.write_all(&payload);
+    drop(cfg_writer);
+    // Intentionally keep `exit_writer` open until the OS tears down this GUI process at exit,
+    // guaranteeing the Wayland/X11 window is completely unmapped before `sb4-game` opens.
+    std::mem::forget(exit_writer);
+    Ok(())
+}
+
+/// Entry point for `sb4-launcher --wait-game <cfg_fd> <exit_fd>` on Linux.
+#[cfg(not(any(windows, target_os = "macos")))]
+pub fn run_game_waiter(cfg_fd: i32, exit_fd: i32) -> Result<(), String> {
+    use std::io::Read;
+    use std::os::fd::FromRawFd;
+
+    // SAFETY: both descriptors were passed open exclusively for this waiter process.
+    let mut cfg_reader = unsafe { std::io::PipeReader::from_raw_fd(cfg_fd) };
+    let mut exit_reader = unsafe { std::io::PipeReader::from_raw_fd(exit_fd) };
+
+    let mut data = Vec::new();
+    cfg_reader.read_to_end(&mut data).map_err(|e| format!("could not read game spec: {e}"))?;
+    drop(cfg_reader);
+    let (spec, launch_exe, launch_args) = decode_waiter_spec(&data)?;
+
+    // Wait until the GUI launcher process has completely exited and released its display socket.
+    let mut sink = [0u8; 16];
+    while matches!(exit_reader.read(&mut sink), Ok(n) if n > 0) {}
+    drop(exit_reader);
+
+    let timings = spec.timings_ms.map(|(p, f)| (std::time::Duration::from_millis(p), std::time::Duration::from_millis(f)));
+    let log_path = game_log_path(&spec.settings_path);
+    let mut command = build_game_command(
+        &spec.exe,
+        &spec.settings_path,
+        spec.nand.as_deref(),
+        &spec.game_args,
+        spec.calibrate,
+        spec.again,
+        timings,
+    );
+    let pipe = launcher_pipe(&mut command);
+    let handoff = match command.spawn() {
+        Ok(child) => GameHandoff {
+            child,
+            pipe: pipe.map(|(reader, writer)| {
+                drop(writer);
+                reader
+            }),
+            launch: spec,
+            started: std::time::SystemTime::now(),
+            log_path,
+        },
+        Err(e) => {
+            use std::os::unix::process::CommandExt;
+            let lines = [e.to_string(), format!("Program: {}", spec.exe.display())];
+            let mut reopen = Command::new(&launch_exe);
+            reopen.args(launch_args).env(AFTER_GAME_FAILURE_ENV, lines.join("\n"));
+            let err = reopen.exec();
+            return Err(format!("Could not reopen the launcher ({}): {err}", launch_exe.display()));
+        }
+    };
+    wait_and_reopen_launcher(handoff, Some(launch_exe), launch_args)
+}
+
+/// Linux: waits without a window while `handoff.child` runs (restarting it in place if it asks
+/// for Restart Game), then replaces this process with a fresh launcher window once the game ends.
+#[cfg(not(any(windows, target_os = "macos")))]
+fn wait_and_reopen_launcher(mut handoff: GameHandoff, launch_exe: Option<PathBuf>, launch_args: Vec<OsString>) -> Result<(), String> {
+    use std::io::Read;
+    use std::os::unix::process::CommandExt;
+
+    let failure: Option<Vec<String>> = loop {
+        let mut restart = false;
+        let mut pipe_restart = false;
+        if let Some(mut pipe) = handoff.pipe.take() {
+            let mut buf = [0u8; 1];
+            if matches!(pipe.read(&mut buf), Ok(1)) {
+                pipe_restart = true;
+                restart = true;
+            }
+        }
+        let status = if pipe_restart {
+            let mut old = handoff.child;
+            std::thread::spawn(move || {
+                let _ = old.wait();
+            });
+            None
+        } else {
+            let status = handoff.child.wait().ok();
+            if status.as_ref().is_some_and(|s| s.code() == Some(sb4_settings::RESTART_EXIT_CODE)) {
+                restart = true;
+            }
+            status
+        };
+
+        if restart {
+            let mut command = build_game_command(
+                &handoff.launch.exe,
+                &handoff.launch.settings_path,
+                handoff.launch.nand.as_deref(),
+                &handoff.launch.game_args,
+                handoff.launch.calibrate,
+                true,
+                None,
+            );
+            let pipe = launcher_pipe(&mut command);
+            match command.spawn() {
+                Ok(child) => {
+                    handoff.child = child;
+                    handoff.pipe = pipe.map(|(reader, writer)| {
+                        drop(writer);
+                        reader
+                    });
+                    handoff.started = std::time::SystemTime::now();
+                    continue;
+                }
+                Err(e) => {
+                    break Some(vec![e.to_string(), format!("Program: {}", handoff.launch.exe.display())]);
+                }
+            }
+        }
+
+        break match status {
+            Some(status) if !status.success() => {
+                let report = crash_report_since(&crash_reports_dir(&handoff.launch.settings_path), handoff.started);
+                Some(game_failure_lines(&handoff.log_path, status, report.as_deref()))
+            }
+            _ => None,
+        };
+    };
+
+    let exe = launch_exe.ok_or_else(|| "could not find the launcher program to reopen".to_string())?;
+    let mut command = Command::new(&exe);
+    command.args(launch_args);
+    match failure {
+        Some(lines) => {
+            command.env(AFTER_GAME_FAILURE_ENV, lines.join("\n"));
+        }
+        None => {
+            command.env_remove(AFTER_GAME_FAILURE_ENV);
+        }
+    }
+    let err = command.exec();
+    Err(format!("Could not reopen the launcher ({}): {err}", exe.display()))
+}
+
 /// The options of a run with a window (see `main.rs`) that take a value, and whether that
 /// value names a file or folder: a restarted launcher, started in its own folder, would
 /// otherwise look for it there.
@@ -1638,6 +2110,23 @@ fn whole_paths(mut args: impl Iterator<Item = std::ffi::OsString>) -> Vec<std::f
             && let Some(value) = args.next()
         {
             out.push(if path { std::path::absolute(&value).map_or(value, PathBuf::into_os_string) } else { value });
+        }
+    }
+    out
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn reopen_args(args: impl Iterator<Item = OsString>) -> Vec<OsString> {
+    let mut out = Vec::new();
+    let mut iter = whole_paths(args).into_iter();
+    while let Some(arg) = iter.next() {
+        let takes_value = VALUE_OPTIONS.iter().any(|(name, _)| arg == *name);
+        if arg == "--play" {
+            continue;
+        }
+        out.push(arg);
+        if takes_value && let Some(value) = iter.next() {
+            out.push(value);
         }
     }
     out
@@ -1775,6 +2264,9 @@ impl eframe::App for LauncherApp {
         if self.options.screenshot.is_none() {
             self.state.save_before_closing();
         }
+        // A build that is under way ends with the launcher.
+        #[cfg(unix)]
+        crate::updates::update::end_builds();
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -1794,10 +2286,18 @@ impl eframe::App for LauncherApp {
         {
             self.seen = Seen { in_view: window_in_view(window), looked_at: at };
         }
-        if drawing(minimised, focused, self.seen.in_view || self.window.is_none()) == Drawing::Seldom {
+        let in_view = if self.window.is_some() { self.seen.in_view } else { counts_as_seen(self.child.is_some()) };
+        if drawing(minimised, focused, in_view) == Drawing::Seldom {
             ctx.request_repaint_after(std::time::Duration::from_millis(SELDOM_MS));
         } else {
-            let interval = frame_interval(refresh_period(self.window), self.child.is_some());
+            #[cfg(any(windows, target_os = "macos"))]
+            let period = refresh_period(self.window);
+            #[cfg(not(any(windows, target_os = "macos")))]
+            let period = {
+                let size = ctx.input(|i| i.viewport().monitor_size.map(|size| size * i.viewport().native_pixels_per_point.unwrap_or(1.0)));
+                refresh_period(&self.state.monitors, size.map(|size| (size.x.round() as u32, size.y.round() as u32)))
+            };
+            let interval = frame_interval(period, self.child.is_some());
             ctx.request_repaint_after(self.pacer.next(std::time::Instant::now(), interval));
         }
         self.frame += 1;
@@ -1891,10 +2391,17 @@ impl eframe::App for LauncherApp {
         }
         // Closing while an update runs asks first, however it was asked for.
         let scripted = self.options.screenshot.is_some();
+        #[cfg(not(any(windows, target_os = "macos")))]
+        let closing_for_game = self.closing_for_game;
+        #[cfg(any(windows, target_os = "macos"))]
+        let closing_for_game = false;
         #[cfg(target_os = "macos")]
         system_quit::follow(ctx, !scripted && self.state.would_ask_to_quit());
-        if !scripted && ctx.input(|i| i.viewport().close_requested()) && !self.state.may_quit() {
+        if !scripted && !closing_for_game && ctx.input(|i| i.viewport().close_requested()) && !self.state.may_quit() {
             ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        if closing_for_game {
+            ctx.send_viewport_cmd(ViewportCommand::Close);
         }
         if self.state.want_quit {
             if scripted || self.state.may_quit() {
@@ -2007,6 +2514,60 @@ mod tests {
         assert_eq!(drawing(false, false, false), Drawing::Seldom);
         assert_eq!(drawing(true, false, false), Drawing::Seldom);
         assert_eq!(drawing(true, true, true), Drawing::Seldom);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn beside_a_game_a_launcher_that_is_not_in_front_hardly_draws() {
+        assert_eq!(drawing(false, false, counts_as_seen(true)), Drawing::Seldom);
+        assert_eq!(drawing(false, true, counts_as_seen(true)), Drawing::Smoothly);
+        // With no game, it moves on beside whatever else is on the desktop.
+        assert_eq!(drawing(false, false, counts_as_seen(false)), Drawing::Smoothly);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn the_pace_is_the_refresh_rate_of_the_screen_the_window_is_on() {
+        use crate::monitors::{Mode, Monitor};
+        let monitor = |width, height, refresh| {
+            let current = Mode { width, height, refresh };
+            Monitor { device: String::new(), id: String::new(), label: String::new(), primary: false, current, modes: vec![current] }
+        };
+        let monitors = [monitor(1920, 1080, 60), monitor(2560, 1440, 165), monitor(1920, 1080, 75)];
+        let rate = |size| refresh_period(&monitors, size).map(|period| (1.0 / period).round() as u32);
+        assert_eq!(rate(Some((2560, 1440))), Some(165));
+        assert_eq!(rate(Some((1920, 1080))), Some(75));
+        assert_eq!(rate(Some((800, 600))), Some(165));
+        assert_eq!(rate(None), Some(165));
+        assert_eq!(refresh_period(&[], None), None);
+    }
+
+    /// The game's side of the pipe is played by a shell, which has the descriptor it is told of.
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn a_game_says_through_its_pipe_that_it_is_to_start_again_and_its_end_is_heard() {
+        for (says, again) in [("printf r >&$FD; sleep 5", true), ("exit 3", false)] {
+            let leaving = Leaving::new();
+            let mut command = Command::new("sh");
+            command.arg("-c").arg(format!("FD=${}; {says}", sb4_settings::LAUNCHER_PIPE));
+            let (reader, writer) = launcher_pipe(&mut command).unwrap();
+            let mut child = command.spawn().unwrap();
+            drop(writer);
+            let ctx = egui::Context::default();
+            let (woken, wakes) = std::sync::mpsc::channel();
+            ctx.set_request_repaint_callback(move |_| {
+                let _ = woken.send(());
+            });
+            wake_when_ended(child.id(), reader, &leaving, ctx);
+            wakes.recv_timeout(std::time::Duration::from_secs(4)).expect("the launcher is woken");
+            assert_eq!(leaving.raised(), again, "{says}");
+            // Still running where it is to start again; else there to be waited for at once.
+            assert_eq!(child.try_wait().unwrap().and_then(|status| status.code()), (!again).then_some(3));
+            let _ = child.kill();
+            let _ = child.wait();
+            leaving.clear();
+            assert!(!leaving.raised());
+        }
     }
 
     #[cfg(windows)]
@@ -2182,5 +2743,37 @@ mod tests {
         // An option left without its value is passed on as it is.
         let args = ["--play", "--nand"].map(std::ffi::OsString::from);
         assert_eq!(whole_paths(args.clone().into_iter()), args);
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn reopening_after_game_drops_play_and_keeps_values() {
+        let whole = |path: &str| std::path::absolute(path).unwrap().into_os_string();
+        let args = ["--settings", "rel/settings.toml", "--play", "--page", "settings"].map(OsString::from);
+        assert_eq!(
+            reopen_args(args.into_iter()),
+            [OsString::from("--settings"), whole("rel/settings.toml"), OsString::from("--page"), OsString::from("settings")]
+        );
+    }
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    #[test]
+    fn waiter_spec_round_trips_arbitrary_paths_and_args() {
+        let spec = GameLaunchSpec {
+            exe: PathBuf::from("/path/with spaces/sb4-game"),
+            settings_path: PathBuf::from("/home/user/.config/sb4-recomp/settings.toml"),
+            nand: Some(PathBuf::from("/tmp/nand dir")),
+            game_args: vec!["--mute".into(), "--stage".into(), "VsKoopaLv1".into()],
+            calibrate: true,
+            again: false,
+            timings_ms: Some((7, 2)),
+        };
+        let launch_exe = PathBuf::from("/opt/starship/sb4-launcher");
+        let launch_args = [OsString::from("--settings"), OsString::from("/tmp/s.toml")];
+        let bytes = encode_waiter_spec(&spec, &launch_exe, &launch_args);
+        let (decoded_spec, decoded_exe, decoded_args) = decode_waiter_spec(&bytes).unwrap();
+        assert_eq!(decoded_spec, spec);
+        assert_eq!(decoded_exe, launch_exe);
+        assert_eq!(decoded_args, launch_args);
     }
 }

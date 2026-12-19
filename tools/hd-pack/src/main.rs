@@ -15,6 +15,13 @@ mod trial;
 mod upscale;
 mod weights;
 
+// The BC7 compressor's prebuilt objects (intel_tex_2's ISPC kernels) refer to the C++ runtime's
+// exception personality, which nothing else links on Linux: linkers that drop unreferenced
+// libraries (rust-lld, the default for Rust on Linux now) then fail on it.
+#[cfg(target_os = "linux")]
+#[link(name = "stdc++")]
+unsafe extern "C" {}
+
 use burn::tensor::{Device, DeviceKind, Tensor, TensorData};
 use std::path::Path;
 use std::process::ExitCode;
